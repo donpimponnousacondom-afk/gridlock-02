@@ -45,7 +45,7 @@ Both builds need **OpenGL 4.1 core**. The first launch takes a little longer whi
 https://github.com/user-attachments/assets/82b76c2f-8dc2-4575-bb1b-0c362d29d453
 
 <p align="center">
-  <strong>HEADHUNT · 29 s · 1080p60</strong> · <a href="https://github.com/donpimponnousacondom-afk/gridlock-02/releases/download/v1.1.0-choom/headhunt-v1.1.mp4">Download MP4 (50.7 MB)</a> · <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/cbbb4f2ace1d8f8b55d8e2464850d27291aa5f04/headhunt-poster.jpg">Poster</a><br>
+  <strong>HEADHUNT · 29 s · 1080p60</strong> · <a href="https://github.com/donpimponnousacondom-afk/gridlock-02/releases/download/v1.1.0-choom/headhunt-v1.1.mp4">Download MP4 (50.7 MB)</a> · <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/f860b628ee919ed26b188d8aca8a471ade07c5c3/headhunt-poster.jpg">Title card (JPG)</a><br>
   Recorded with v1.1.0-choom, before the sound update.
 </p>
 
