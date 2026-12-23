@@ -1543,7 +1543,7 @@ function keyboard(y) {
   // Four rows end at y + 220, clear of the Home gesture below.
   const keyH = 48, pitch = 54;
   const rows = ["qwertyuiop", "asdfghjkl", "zxcvbnm", "1234567890", "@#$%&*()-", "!?'\":;/"];
-  rr(0, y, 720, 260, 0, 0x17151f, .97);
+  rr(0, y, 720, 840 - y, 0, 0x17151f, .97);
   ln(0, y, 720, y, 1, WHITE, .10);
   for (let r = 0; r < 3; r++) {
     const q = rows[r + (kbMode == 2 ? 3 : 0)];
@@ -2313,6 +2313,7 @@ function appDraw() {
 }
 function camPower(on) { H.camOpen(on); }
 function clearKeys() {
+  if (H) H.resetKeys?.();
   pressed.length = 0;
   padPressed.length = 0;
   typed = "";
@@ -5552,10 +5553,11 @@ function mapsDraw() {
   // hands on the map
   const top = G.going ? 150 : 112, low = G.have ? 658 : 800;
   const by = (G.have ? 640 : 780) - 214;
-  // Pins and their labels are painted under the search, route and zoom controls.
-  const onMap = gestureInside(0, top, 720, low - top) &&
-                     !within(P.sx, P.sy, 652, by, 48, 210) && !within(P.x, P.y, 652, by, 48, 210);
-  if (held(0, top, 720, low - top) && P.drag) {
+  // A near miss beside Zoom should not replace a route with a dropped marker.
+  const fromControls = within(P.sx, P.sy, 640, by, 80, 210);
+  const onMap = !fromControls && gestureInside(0, top, 720, low - top) && !within(P.x, P.y, 640, by, 80, 210);
+  // A pan belongs to the surface where it began, even if it leaves that surface.
+  if (!fromControls && held(0, top, 720, low - top) && P.drag) {
     G.follow = false;
     const c = cos(-G.a), s = sin(-G.a), dx = P.dx / G.k, dy = P.dy / G.k;
     G.x -= dx * c - dy * s;
@@ -5712,7 +5714,8 @@ function mapsDraw() {
     if (len(route_)) {
       const leftM = fmax(0, G.total - (G.going ? G.done : 0)), sec = leftM / 10.5 + len(turns) * 4;
       txt(sec < 60 ? str(int(sec)) + " sec" : str(int(sec / 60)) + " min " + str(int(fmod(sec, 60))) + " s", 40, 720, 20, 12, 0x17805a);
-      txt(metres(leftM) + "  \x83  " + str(imax(0, len(turns) - 1)) + " turns  \x83  from " + fitTxt(roadAt(G.me.x, G.me.z), 15, 150), 160, 720, 15, 10, 0x6a6f80);
+      const count = imax(0, len(turns) - 1);
+      txt(metres(leftM) + "  \x83  " + str(count) + (count == 1 ? " turn" : " turns") + "  \x83  from " + fitTxt(roadAt(G.me.x, G.me.z), 15, 150), 160, 720, 15, 10, 0x6a6f80);
       let x = 40;
       for (let i = 0; i < len(turns) && x < 470; i++) {  // the streets, in order
         const r = fitTxt(turns[i].road, 14, 120);
@@ -5746,19 +5749,23 @@ function mapsDraw() {
     }
   }
   if (!modal) {
+    grad(0, 806, 720, 34, 0, 0x2a3350, 0x2a3350, .92);
     uiOn = was;
     return;
   }
   // search
   uiOn = was;
-  G.query += typed;
+  if (len(typed)) G.query = sub(G.query + typed, 0, 96);
   typed = "";
   if (hasKey(KEY_BKSP) && len(G.query)) G.query = sub(G.query, 0, len(G.query) - 1);
-  rr(0, 0, 720, 840, 0, 0xf6f4ee, .98);
+  rr(0, 44, 720, 796, 0, 0xf6f4ee, .98);
   rr(16, 54, 688, 50, 25, WHITE);
   edge(16, 54, 688, 50, 25, 2, 0x1f6fff);
-  txt(len(G.query) ? G.query : Str("Where to?"), 40, 79, 19, 11, len(G.query) ? INK : 0x9a9fae);
-  if (fmod(S.t, 1) < .55) rr(42 + tw(G.query, 19), 66, 2, 26, 1, 0x1f6fff);
+  const queryWidth = tw(G.query, 19), queryX = fmin(40, 596 - queryWidth);
+  clip(40, 55, 564, 48);
+  txt(len(G.query) ? G.query : Str("Where to?"), queryX, 79, 19, 11, len(G.query) ? INK : 0x9a9fae);
+  if (fmod(S.t, 1) < .55) rr(queryX + queryWidth + 2, 66, 2, 26, 1, 0x1f6fff);
+  unclip();
   if (button(612, 60, 82, 38, "Cancel", 0xe8e5dc, INK, 15, 19)) {
     G.search = false;
   }
@@ -6486,6 +6493,7 @@ function calcDraw() {
   // Let the parser see the whole expression, including incomplete names and unknown characters.
   for (let i = 0; i < len(typed); i++) {
     const c = sub(typed, i, 1);
+    if (C.fresh && c == " ") continue;  // a space before an operator keeps the last result
     calcKey(c == "x" || c == "X" ? Str("*") : c == "E" ? c : lower(c));
   }
   typed = "";
@@ -7864,6 +7872,7 @@ async function loadPhotos() {
 // ---- what the phone asks for ----
 let words24 = null;
 H = {
+  resetKeys() { down.clear(); },
   clock(c) {
     const d = new Date(), L = navigator.language || 'en';
     if (words24 === null) { const o = new Intl.DateTimeFormat(L, {hour: 'numeric'}).resolvedOptions(); words24 = !o.hour12; }
@@ -8001,14 +8010,20 @@ addEventListener('keydown', e => {
   if (!want) { if (e.code == 'Space' || e.code == 'Enter') { startSound(); setFold(true); e.preventDefault(); } return; }
   startSound();
   const text = sysWantsText(), code = CODES[e.code] || (!text && WASD[e.code]);
+  // An old physical key must not acquire a new meaning while it is still repeating.
+  if (e.repeat && !down.has(e.code)) { e.preventDefault(); return; }
   if (code && !(text && e.code == 'Space')) {
-    if (!e.repeat || code <= KEY_DOWN || code == KEY_BKSP) sysKey(code, true);
+    if (e.repeat ? code <= KEY_DOWN || code == KEY_BKSP : ![...down.values()].includes(code)) sysKey(code, true);
     down.set(e.code, code);
     e.preventDefault();
-  }
+  } else if (!e.repeat) down.set(e.code, 0);
   if ([...e.key].length === 1) { sysText(e.key.codePointAt(0)); if (text) e.preventDefault(); }
 });
-const release = c => { if (down.has(c)) { sysKey(down.get(c), false); down.delete(c); } };
+const release = c => {
+  const code = down.get(c);
+  down.delete(c);
+  if (code && ![...down.values()].includes(code)) sysKey(code, false);
+};
 addEventListener('keyup', e => release(e.code));
 addEventListener('blur', () => { down.clear(); finger = null; sysPointer(3, 0, 0); });
 
