@@ -2,6 +2,8 @@
 
 These are the films and stills for the [Honda garage](https://github.com/OminousIndustries/gridlock-02/pull/4), [Lott Demolition](https://github.com/OminousIndustries/gridlock-02/pull/5) and [IFONE](https://github.com/OminousIndustries/gridlock-02/pull/7).
 
+**Meet the cast.** [Watch Times Square at night](./after-hours.mp4), [see the sixteen portraits](./portraits.jpg) or [compare the two versions of the animation](./motion-test.mp4) from matching camera positions.
+
 **Try IFONE in Chrome.** Download [ifone.zip](https://github.com/donpimponnousacondom-afk/gridlock-02/raw/refs/heads/gridlock-media/ifone.zip), extract the single [ifone.html](./ifone.html) file and open it locally. Everything runs offline. The browser camera starts with a simulated street and can use a webcam with your permission. The native C++ phone photographs the live city.
 
 **[Compare the game and Chrome](https://github.com/donpimponnousacondom-afk/gridlock-02/raw/refs/heads/gridlock-media/ifone-compare.zip).** Extract both files and open `ifone-compare.html`. Use the slider to compare the native C++ and WebGL captures, or select Difference to see where pixels changed. The 21 screen pairs were recorded at 720 × 840 before the 3D glass and lighting.
