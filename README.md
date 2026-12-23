@@ -4,7 +4,7 @@
 
 https://github.com/user-attachments/assets/82b76c2f-8dc2-4575-bb1b-0c362d29d453
 
-**HEADHUNT · 29 s · 1080p60** · [Download the MP4 (51 MB)](https://github.com/donpimponnousacondom-afk/gridlock-02/releases/download/v1.1.0-choom/headhunt-v1.1.mp4) · [Poster](./headhunt-poster.jpg) · [Get the game](https://github.com/donpimponnousacondom-afk/gridlock-02/releases/latest)
+**HEADHUNT · 29 s · 1080p60** · [Download the MP4 (51 MB)](https://github.com/donpimponnousacondom-afk/gridlock-02/releases/download/v1.1.0-choom/headhunt-v1.1.mp4) · [Title card (JPG)](./headhunt-poster.jpg) · [Get the game](https://github.com/donpimponnousacondom-afk/gridlock-02/releases/latest)
 
 Marcy's job on the phone, the subway stairs, one wave in fast forward, the train and the bigger guns. A scripted player recorded it with the code of v1.1.0-choom. It had the guns already, and the rocket is slowed down in the edit. All sounds and the music come from the game.
 
