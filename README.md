@@ -10,7 +10,7 @@
 
 <p align="center">
   <strong><a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/50328db64a4f446f735cad111561a8514cd3a923/one-file.mp4">One C++ File</a></strong> · 45 s · 1080p60 · 49.4 MB<br>
-  <a href="https://github.com/donpimponnousacondom-afk/gridlock-02/releases/tag/v1.1.1-choom">Play</a> · <a href="https://ifone.vercel.app/"><strong>Try IFONE</strong></a> · <a href="#controls">Controls</a> · <a href="#build-the-release">Build</a> · <a href="LICENSE.md">Permissions</a>
+  <a href="https://github.com/donpimponnousacondom-afk/gridlock-02/releases/tag/v1.1.1-choom">Play</a> · <a href="https://ifone.vercel.app/"><strong>Try IFONE</strong></a> · <a href="#controls">Controls</a> · <a href="#build-the-release">Build</a> · <a href="#license">License</a>
 </p>
 
 ## New York City, fall 2002
@@ -434,4 +434,8 @@ The game uses macOS frameworks and needs no extra assets or libraries.
 
 </details>
 
-**Permissions.** When asked about sharing a Windows build, the author wrote [“Do whatever you please with this repo haha” in issue #10](https://github.com/OminousIndustries/gridlock-02/issues/10#issuecomment-7990972741). [Read the full context and see the Discord screenshot](LICENSE.md). This fork preserves the author’s wording without adding a project-wide license.
+## License
+
+GRIDLOCK ’02 is in the public domain under the [Unlicense](LICENSE): do whatever you want with it. [The original author released his game that way](https://github.com/OminousIndustries/gridlock-02/blob/main/LICENSE), and this fork does the same with everything it added.
+
+A few parts belong to others. **Jolt Physics** stays under the MIT licence, so keep its notice if you use that code. The authors of the **Linux and Windows ports** have not named terms for their lines yet. [All credits and exceptions](NOTICE.md)

@@ -5,6 +5,9 @@
 //  Jersey. Steal any car, ride motorcycles and BMX bikes, skate the old block,
 //  wreck soft-body cars, run from the police, or work through twelve jobs.
 //
+//  Public domain under the Unlicense: https://unlicense.org, or the LICENSE file next to this one. Not ours to give away: Jolt Physics (MIT, keep the
+//  notice above that part) and the lines from Miguel Andrade's Linux port and Exvin2's Windows port, who have not named terms. The movement clips are CC0.
+//
 //  Build & run (macOS, nothing to install beyond Apple's compiler):
 //
 //    clang++ -std=c++17 -O2 gridlock.cpp -o gridlock -framework Cocoa -framework OpenGL -framework CoreText -framework CoreGraphics -framework AudioToolbox
