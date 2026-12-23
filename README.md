@@ -18,9 +18,15 @@
 One block south of the park in Hell’s Kitchen, five Hondas are parked nose to tail. Head east and you’ll find a chain saw. Wait until dark and the subway wants a word with you. Stay right where you are, press **F2** and steal a car in the tiny city inside your phone.
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-sh.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/on-46th.jpg"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/on-46th.webp" alt="A Prelude clears the taxis on West 34th. Download the jump and landing."></picture></a>
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-unfold.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/in-pocket.jpg"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/in-pocket.webp" alt="IFONE unfolds and a spinning Möbius strip lights up the screen. Download the boot sequence."></picture></a>
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/rpg.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/on-47th.jpg"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/on-47th.webp" alt="A brick facade gives way under a fire escape. Download the demolition film."></picture></a>
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/50328db64a4f446f735cad111561a8514cd3a923/one-file.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/one-file.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/one-file.gif"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/one-file.gif" alt="A red Honda jumps a line of taxis, then a skater launches off a ramp. Open One C++ File with sound."></picture></a>
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-unfold.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/ifone-unfold.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/ifone-unfold.gif"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/ifone-unfold.gif" alt="The hinged phone opens, a text Möbius strip spins and the home screen appears. Open Unfold IFONE with sound."></picture></a>
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/launch.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/launch.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/launch.gif"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/launch.gif" alt="A white NSX races through Times Square with police lights reflecting off the wet pavement. Open West 46th with sound."></picture></a>
+</p>
+
+<p align="center">
+  <strong>Tap a preview for the MP4 with sound.</strong><br>
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/50328db64a4f446f735cad111561a8514cd3a923/one-file.mp4">One C++ File</a> · <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-unfold.mp4">Unfold IFONE</a> · <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/launch.mp4">West 46th</a><br>
+  <a href="https://github.com/donpimponnousacondom-afk/gridlock-02/tree/gridlock-media/motion">All 20 films and full-length GIFs</a>
 </p>
 
 **GRIDLOCK ’02** is an open-world skating and driving game set in Manhattan and New Jersey. Take on twelve jobs or explore on your own. This fork of [Bijan Bowen’s original game](https://github.com/OminousIndustries/gridlock-02) generates the streets, vehicles, people, music and sound effects in [160,437 lines of C++](https://github.com/donpimponnousacondom-afk/gridlock-02/blob/b4d001456379c6350e696a59e07e85fb44d6cd9b/gridlock.cpp). No asset pack required. Rigid bodies run on [Jolt Physics](https://github.com/jrouwe/JoltPhysics) by Jorrit Rouwe, and some movement comes from the CC0 library of [Mesh2Motion](https://mesh2motion.org). Both are part of the file.
@@ -39,8 +45,9 @@ Both builds need **OpenGL 4.1 core**. The first launch takes a little longer whi
 ### New: the subway after dark
 
 <p align="center">
-  <a href="https://github.com/donpimponnousacondom-afk/gridlock-02/releases/download/v1.1.0-choom/headhunt-v1.1.mp4"><img width="100%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/cbbb4f2ace1d8f8b55d8e2464850d27291aa5f04/headhunt-poster.jpg" alt="HEADHUNT. Download the 29-second video with sound: a job on the phone, down the subway stairs, one wave in fast forward, the train and the bigger guns."></a><br>
-  <strong><a href="https://github.com/donpimponnousacondom-afk/gridlock-02/releases/download/v1.1.0-choom/headhunt-v1.1.mp4">HEADHUNT, the video</a></strong> · 29 s · 1080p60 · 51 MB · recorded with v1.1.0-choom, before the new sounds
+<a href="https://github.com/donpimponnousacondom-afk/gridlock-02/releases/download/v1.1.0-choom/headhunt-v1.1.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/headhunt-v1.1.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/headhunt-v1.1.gif"><img width="86%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/headhunt-v1.1.gif" alt="Enter the subway through the turnstiles and face the rush on the platform. Open HEADHUNT with sound."></picture></a><br>
+  <strong><a href="https://github.com/donpimponnousacondom-afk/gridlock-02/releases/download/v1.1.0-choom/headhunt-v1.1.mp4">HEADHUNT</a></strong> · 29 s · 1080p60 · 51 MB · <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/cbbb4f2ace1d8f8b55d8e2464850d27291aa5f04/headhunt-poster.jpg">Poster</a><br>
+  Recorded with v1.1.0-choom, before the sound update.
 </p>
 
 <details>
@@ -85,29 +92,67 @@ Both programs were built from the published file and played in a real window wit
 
 Walk one block south from the starting park. Look along the south curb between 10th and 9th Avenue. All five cars are unlocked. Press **F** to get in, **Shift+C** to take a photo or **Z** after a landing to watch the replay.
 
-<p align="center">
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/meet-club.jpg"><img width="49%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/meet-avenue.jpg" alt="Five Hondas lined up under the trees on West 46th. Open the overhead view."></a>
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/launch.mp4"><img width="49%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/marquee.jpg" alt="A white NSX under reflected signs in a rain-soaked Times Square. Download West 46th."></a>
-</p>
-
 The Civic Type R is right-hand drive. The S2000 is open to the sky. The lowered Prelude with the carbon hood flew **80.97 metres** across the quarry in our stunt run. The [slow-motion replay](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-carbon.mp4) shows what the landing did to the bodywork.
 
-**[West 46th · 45 s](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/launch.mp4)** · [HDR10](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/launch-hdr.mp4) · [4K poster](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/west-46th.png) · [Tour the fleet](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/fleet.mp4)
+<div align="center">
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/civic.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/civic.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/civic.gif"><img width="100%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/civic.gif" alt="A white Civic leaves the terminal roof and hits the barrier. Open Civic Type R · EK9 with sound."></picture></a><br>
+      <strong>Civic Type R · EK9</strong><br>
+      Terminal roof<br>19.72 m<br>
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/civic.mp4">MP4</a> · <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/civic-hdr.mp4">HDR10</a>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/s2000.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/s2000.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/s2000.gif"><img width="100%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/s2000.gif" alt="The open-top S2000 sails off the ramp and lands on the Hudson sand barge. Open S2000 · AP1 with sound."></picture></a><br>
+      <strong>S2000 · AP1</strong><br>
+      Hudson barge<br>57.06 m<br>
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/s2000.mp4">MP4</a> · <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/s2000-hdr.mp4">HDR10</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/nsx.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/nsx.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/nsx.gif"><img width="100%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/nsx.gif" alt="A red NSX clears a ramp and crashes into a police roadblock in New Jersey. Open NSX · NA1 with sound."></picture></a><br>
+      <strong>NSX · NA1</strong><br>
+      Jersey roadblock<br>52.31 m<br>
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/nsx.mp4">MP4</a> · <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/nsx-hdr.mp4">HDR10</a>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-sh.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/prelude-sh.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/prelude-sh.gif"><img width="100%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/prelude-sh.gif" alt="A red Prelude clears rush-hour traffic on West 34th. Open Prelude Type SH · BB6 with sound."></picture></a><br>
+      <strong>Prelude SH · BB6</strong><br>
+      West 34th<br>45.79 m<br>
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-sh.mp4">MP4</a> · <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-sh-hdr.mp4">HDR10</a>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-carbon.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/prelude-carbon.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/prelude-carbon.gif"><img width="100%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/prelude-carbon.gif" alt="The lowered Prelude jumps the quarry and hits a truck. Open Prelude · carbon hood with sound."></picture></a><br>
+      <strong>Carbon Prelude</strong><br>
+      Quarry truck<br>80.97 m<br>
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-carbon.mp4">MP4</a> · <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-carbon-hdr.mp4">HDR10</a>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/fleet.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/fleet.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/fleet.gif"><img width="100%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/fleet.gif" alt="An orange coupe and a yellow taxi roll past the camera. Open Tour the fleet with sound."></picture></a><br>
+      <strong>Tour the fleet</strong><br>
+      Coupes and cabs<br>17 seconds<br>
+      <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/fleet.mp4">MP4</a> · <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/fleet-hdr.mp4">HDR10</a>
+    </td>
+  </tr>
+</table>
+</div>
+
+Watch the S2000 land on a sand barge or follow the Prelude Type SH over rush-hour traffic. We recorded all five stunts at **1080p60** with stereo game audio. Each one ends with a second angle at half speed. Scripted inputs set up the jump. The game simulates tire contact, suspension, soft-body damage and loose panels. The distances above are the longest jumps in those runs.
+
+**[West 46th · 45 s](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/launch.mp4)** · [HDR10](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/launch-hdr.mp4) · [4K poster](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/west-46th.png) · [Times Square in the rain](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/marquee.jpg)
 
 For the original *West 46th* trailer, we made the soundtrack on the phone. That’s Sublevel playing *Green Wave* at 144 BPM.
 
 <details>
-<summary><strong>Five jumps and five landings</strong> · 1080p60 with stereo game audio</summary>
+<summary><strong>Photo album</strong> · All five Hondas on West 46th</summary>
 
-| Honda | Run | Longest jump | Film |
-| --- | --- | ---: | --- |
-| Civic Type R · EK9 | Terminal roof | 19.72 m | [SDR](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/civic.mp4) · [HDR10](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/civic-hdr.mp4) |
-| S2000 · AP1 | Hudson sand barge | 57.06 m | [SDR](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/s2000.mp4) · [HDR10](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/s2000-hdr.mp4) |
-| NSX · NA1 | Jersey roadblock | 52.31 m | [SDR](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/nsx.mp4) · [HDR10](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/nsx-hdr.mp4) |
-| Prelude Type SH · BB6 | West 34th at rush hour | 45.79 m | [SDR](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-sh.mp4) · [HDR10](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-sh-hdr.mp4) |
-| Prelude · carbon hood | Quarry truck | 80.97 m | [SDR](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-carbon.mp4) · [HDR10](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-carbon-hdr.mp4) |
-
-Each run ends with a second angle at half speed. Scripted inputs set up the jump. The game simulates tire contact, suspension, soft-body damage and loose panels. Distances come from those runs.
+<p align="center">
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/meet-club.jpg"><img width="100%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/meet-avenue.jpg" alt="Five Hondas lined up under the trees on West 46th. Open the overhead view."></a>
+</p>
 
 Open the [overhead lineup](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/meet-club.jpg), [carbon-hood close-up](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/prelude-blue.jpg) or [quarry still](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/quarry.jpg). Around the city, each Honda has a 50% chance of wearing Milano Red. Other vehicles keep their own palettes, even at the respray shop.
 
@@ -118,8 +163,8 @@ Open the [overhead lineup](https://raw.githubusercontent.com/donpimponnousacondo
 From the same park, walk east on West 47th. Pick up both tools at the bench under the **Lott Demolition** sign on the north sidewalk. Press **6** and hold **J** against a brick wall. When the last bricks fall, walk through the doorway you just made.
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/chainsaw.mp4"><img width="49%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/brick.jpg" alt="The chain saw cuts a doorway through a painted brick wall. Download the materials film."></a>
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/rpg.mp4"><img width="49%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/rubble.jpg" alt="A brick building comes down around a bent fire escape. Download the collapse."></a>
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/chainsaw.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/chainsaw.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/chainsaw.gif"><img width="49%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/chainsaw.gif" alt="A chain saw cuts a doorway in the painted brick wall. The player steps through it. Open Chain saw with sound."></picture></a>
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/rpg.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/rpg.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/rpg.gif"><img width="49%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/rpg.gif" alt="A rocket hits a brick building. The fire escape tears away as the floors fall. Open Four hits from the roof with sound."></picture></a>
 </p>
 
 Try the saw on [timber](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/timber.jpg) and [steel](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/steel.jpg). Listen for the change in pitch. For the rocket launcher, press **5**, hold **Q** to aim and fire with **J**. Repeated hits can bring down smaller buildings. The openings you make persist in your save.
@@ -160,9 +205,9 @@ Play all ten apps at **[ifone.vercel.app](https://ifone.vercel.app/)** · [Downl
 In a browser, tap the phone or press **Space**. In the game, pull over and press **F2** (**Fn+F2** on a Mac with brightness keys). A Möbius strip made of colored text spins as the two halves open and Ominous Industries OS™ unlocks. Traffic keeps moving behind the screen. Click to tap, drag to aim, right-click or press **Esc** to go back. Press **F2** again to pocket it.
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-camera.mp4"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/live.jpg" alt="Photographing a red NSX through the IFONE camera. Download the photo-to-music demo."></a>
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-acid.mp4"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/acid.jpg" alt="Sublevel’s drum grid and ACID sequencer. Download Rust Belt with audio."></a>
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-drive.mp4"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/pocket-ride.jpg" alt="Driving through an isometric intersection on the phone from inside a full-size Civic. Download the drive."></a>
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-camera.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/ifone-camera.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/ifone-camera.gif"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/ifone-camera.gif" alt="An NSX photo turns into a beat and a board for Snake Cubed. Open Camera to Snake Cubed with sound."></picture></a>
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-drive.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/ifone-drive.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/ifone-drive.gif"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/ifone-drive.gif" alt="A tiny car turns through an isometric intersection on the phone inside a Civic. Open Gridlock Mini with sound."></picture></a>
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-desk.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/ifone-desk.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/ifone-desk.gif"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/ifone-desk.gif" alt="The calculator, local mail and moving wallpapers on IFONE. Open Calculator, Mail and Walls with sound."></picture></a>
 </p>
 
 ### Take a photo you can hear
@@ -171,6 +216,18 @@ In a browser, tap the phone or press **Space**. In the game, pull over and press
 2. Open **Sublevel**, tap the band again and select your photo. **The Strip** reads the light in sixteen vertical slices of the picture and turns it into a bar of music.
 3. Press **Space** to play. In the game, fold the phone and skate away with the beat still playing. Or use The Strip to [grow a garden in Snake Cubed](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-camera.mp4).
 
+<div align="center">
+<table>
+  <tr>
+    <td width="40%" rowspan="2" align="center"><a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-vertical.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/ifone-vertical.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/ifone-vertical.gif"><img width="100%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/ifone-vertical.gif" alt="A route to Bryant Park, the red NSX in the viewfinder and a turn in Snake Cubed. Open IFONE in portrait with sound."></picture></a></td>
+    <td width="60%" align="center"><a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-mix.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/ifone-mix.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/ifone-mix.gif"><img width="100%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/ifone-mix.gif" alt="The player edits a beat and folds the phone in Times Square. Open Mix Rust Belt with sound."></picture></a></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-acid.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/ifone-acid.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/ifone-acid.gif"><img width="100%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/ifone-acid.gif" alt="The sequencer cursor, bass waveform and spinning record follow the beat. Open Rust Belt · live performance with sound."></picture></a></td>
+  </tr>
+</table>
+</div>
+
 **[Hear Rust Belt · 18 s](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-acid.mp4)** · [See the sequencer](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-acid.png) · [Watch the portrait trailer · 28 s](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-vertical.mp4)
 
 The bass starts alone at 138 BPM. Listen for it to drop out at 0:07, return at 0:11 and switch from a square wave to a sawtooth at 0:14. Every note comes from the game’s synth.
@@ -178,7 +235,7 @@ The bass starts alone at 138 BPM. Listen for it to drop out at 0:07, return at 0
 The in-game phone runs natively in C++ and sees the live city. The browser edition uses WebGL 2, starts with a simulated street and can use a webcam with your permission. To play offline, unzip the [single-file edition](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone.zip) and open `ifone.html` in Chrome.
 
 <details>
-<summary><strong>Phone apps, photo storage and five films in SDR and HDR10</strong></summary>
+<summary><strong>How to use all ten apps, compare the two editions and find your photos</strong></summary>
 
 **[Compare Chrome with the game](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-compare.zip)** · Extract both files and open `ifone-compare.html`. Drag the divider across 21 pairs of screens or choose **Diff** to see where the pixels differ.
 
@@ -197,6 +254,8 @@ The in-game phone runs natively in C++ and sees the live city. The browser editi
 
 IFONE keeps mail, music and settings in `ifone.txt` beside your [save](#save-locations). Camera keeps a twelve-picture album and exports bitmaps to `IFONE Photos` there. Removing a picture from the album leaves its exported file on disk. A warning appears if the game can’t write to the folder. In that case, new pictures last only until you quit.
 
+</details>
+
 | In-game recording | Film |
 | --- | --- |
 | Unfold the phone and set a route | [SDR](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-unfold.mp4) · [HDR10](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-unfold-hdr.mp4) |
@@ -205,19 +264,27 @@ IFONE keeps mail, music and settings in `ifone.txt` beside your [save](#save-loc
 | Edit Rust Belt and take it into the street | [SDR](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-mix.mp4) · [HDR10](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-mix-hdr.mp4) |
 | Try Calculator, Mail and a living wallpaper | [SDR](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-desk.mp4) · [HDR10](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/ifone-desk-hdr.mp4) |
 
-</details>
-
 ## Times Square after dark
 
 <p align="center">
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/portraits.jpg"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/call.jpg" alt="Taking a phone call in Times Square. Open the sixteen portraits."></a>
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/after-hours.mp4"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/street-flip.jpg" alt="A skater flips the board under the Times Square signs. Download the night film."></a>
-  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/after-hours-hdr.mp4"><img width="32%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/pursuit.jpg" alt="A police cruiser in pursuit on wet pavement. Download the HDR10 night film."></a>
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/after-hours.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/after-hours.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/after-hours.gif"><img width="49%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/after-hours.gif" alt="A skater flips the board and lands under the neon signs in Times Square. Open The night shift with sound."></picture></a>
+  <a href="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/motion-test.mp4"><picture><source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/stills/motion-test.jpg"><source media="(max-width: 676px)" srcset="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/compact/motion-test.gif"><img width="49%" src="https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/7e3a7eba43ac6074d35712234b2e91009ee017c1/motion/previews/motion-test.gif" alt="Two versions of a character speaking and cheering, shown side by side. Open Character animation with sound."></picture></a>
 </p>
 
 Press **G** to grab your board, **W** to push and **Space** to ollie. Stop beside the crowd and watch someone [answer a call](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/call.gif). The same file that simulates a car’s suspension moves the caller’s eyes, jaw and wrists.
 
 [The night shift · 16 s](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/after-hours.mp4) · [HDR10](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/after-hours-hdr.mp4) · [Sixteen portraits](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/portraits.jpg) · [Compare the character animation](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/motion-test.mp4)
+
+[Browse all 20 films and full-length GIFs](https://github.com/donpimponnousacondom-afk/gridlock-02/tree/gridlock-media/motion) · [Launch IFONE in your browser](https://ifone.vercel.app/)
+
+<details>
+<summary><strong>Still frames from the films</strong></summary>
+
+- **West 46th and 47th** · [Prelude in flight](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/on-46th.jpg) · [Chain saw](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/brick.jpg) · [Fire escape](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/on-47th.jpg) · [Rubble](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/rubble.jpg)
+- **IFONE** · [Unfold](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/in-pocket.jpg) · [Camera](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/live.jpg) · [Sublevel](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/acid.jpg) · [Gridlock Mini](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/pocket-ride.jpg)
+- **Times Square** · [Phone call](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/call.jpg) · [Skate trick](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/street-flip.jpg) · [Police chase](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/839d3fa876b57789e5062aced11aea447a068730/pursuit.jpg)
+
+</details>
 
 ## Controls
 
