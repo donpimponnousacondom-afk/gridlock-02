@@ -1,5 +1,11 @@
 # GRIDLOCK ’02 footage
 
+[![One C++ File. Download the 45-second GRIDLOCK ’02 gameplay trailer.](./one-file-cover.png)](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/gridlock-media/one-file.mp4)
+
+**[One C++ File · 45 s · 1080p60 · 49.4 MB](https://raw.githubusercontent.com/donpimponnousacondom-afk/gridlock-02/gridlock-media/one-file.mp4)** · [Poster](./one-file-cover.png) · [Get the game](https://github.com/donpimponnousacondom-afk/gridlock-02/releases/latest)
+
+At 0:30 the orchestra drops out and the phone takes over. The beat comes from Sublevel, the game’s own synth. The trailer combines scripted in-game shots with AI-generated narration and orchestral music, a faster phone unlock and extra sparks and debris.
+
 **West 46th · 45 s**   [Download the launch trailer in SDR](./launch.mp4) · [HDR10](./launch-hdr.mp4) · [IFONE in portrait](./ifone-vertical.mp4) · [4K cover](./west-46th.png)
 
 Five Hondas, a folding phone and a demolition crew. The soundtrack, *Green Wave*, uses the IFONE Sublevel synth at 144 BPM. The engine sounds and impacts come from the game.
