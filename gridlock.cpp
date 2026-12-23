@@ -51698,6 +51698,89 @@ struct Noises : Foley {
     return o.empty() ? make(kind) : o;
   }
 };
+// ---- a small two-stroke, bang by bang ----
+// The chain saw, both the one that runs in the mixer and the one that is being started. Every turn of the crank is an event of its own: how full the cylinder was, when it went
+// off, how fast the port opened. The muffler, the tank and the bar are resonances that stay where they are whatever the revs do; that, and that no two bangs are alike, is
+// the difference between an engine and a buzzer.
+struct TwoStroke {
+  static constexpr float SR = 44100;
+  enum { PIPE = 128 };
+  float crank = 0, spark = 1;  // crank: turned by hand, so many turns a second. spark: how many of the turns get one
+  float hz = 0;                // turns a second
+  Svf box[4], steel[3], inlet, hiss, teeth, meat;
+  float left = 1, full = 1, burble = 1, port = 0, open_ = 0, rise = .8f, jet = 0, slow_ = 0, back = 0, pipe[PIPE] = {};
+  float gulp = 0, gulpIn = 0, gulpAt = 0, knock = 0, knockIn = 0, knockAt = 0, link = 0, bite = 0, dull = 0, lug = 0, lugTo = 0, lugT = 0, drift = 0;
+  int odd = 0, run = 0, tooth = 0, w = 0;
+  TwoStroke() {
+    box[0].set(185, .8f), box[1].set(410, .9f), box[2].set(1010, 1.3f), box[3].set(2700, .8f);
+    steel[0].set(1870, 14), steel[1].set(3140, 17), steel[2].set(4730, 15);  // clutch bell, bar, cooling fins
+    inlet.set(430, 1.6f), hiss.set(5200, .5f), teeth.set(3600, .6f), meat.set(1500, .5f);
+  }
+  // rev 0..1: the throttle. load 0..1: how hard it cuts. nz: whose noise it uses
+  void play(float *x, int n, float rev, float load, float slow, Hiss &nz) {
+    auto uni = [&] { return .5f + .5f * nz(); };
+    const float dt = n / SR, want = crank > 0 ? crank : (28 + 138 * rev) * (1 - .22f * load);
+    if (hz <= 0 || crank > 0) hz = want;
+    hz += (want - hz) * (1 - expf(-dt * (want > hz ? 14 : 6)));  // a flywheel: it takes the throttle quickly and gives it back slowly
+    const float race = sat((rev - .55f) * 4) * (1 - sat(load * 3));
+    if ((lugT -= dt) < 0) lugT = .04f + .30f * uni() * uni(), lugTo = -.110f * uni() * uni() * load + .032f * nz() * race;  // the chain grabs, the revs drop, it eats its way free; with nothing to grab they hunt, for a revving saw held on one straight note is a drone
+    lug += (lugTo - lug) * (1 - expf(-dt * (lugTo < lug ? 30 : 7)));
+    drift += (nz() * .45f - drift) * (1 - expf(-dt * 2.5f));  // and no governor holds it to the hair
+    const float f = hz * (1 + lug + drift), open = sat((f - 45) / 120), idle = 1 - sat((f - 55) / 45), chain = sat((f - 75) / 50);
+    const float fall = expf(-1 / (SR * lerp(.0027f, .0010f, open))), tear = expf(-1 / (SR * lerp(.0070f, .0021f, open))), blunt = expf(-1 / (SR * .0007f)), turn = SR / std::max(4.f, f * slow), step = 7 / turn;
+    const float loud = .58f * (1 + .66f * idle - .22f * load - .10f * race), out = 1.4f * (1.06f + .16f * idle - .12f * race + .20f * load), wind = .24f + .38f * open, floor_ = .06f * sat(f / 45);
+    const float low = lerp(1.25f, .85f, open), high = lerp(1, 1.25f, open);  // racing, it rasps more than it hums
+    for (int i = 0; i < n; i++) {
+      if (--left <= 0) {
+        // One that did not fire is full of fresh mixture for the next turn; one that did has its own smoke in it. Idling, that makes it limp; racing with nothing to cut, it burbles.
+        if (run-- <= 0) run = 2 + (int)(uni() * 14), burble = uni() < .24f ? .1f : .5f + .5f * uni();
+        float k;
+        if (uni() < .16f * idle + (odd ? .62f * idle + .9f * race * burble : 0))
+          k = lerp(.10f + .25f * uni(), 1 - .8f * burble, race), odd = 0;
+        else
+          k = lerp(lerp(.86f, 1.12f, uni()) * (odd ? .94f : 1.08f), 1 + .17f * nz(), (1 - idle) * (1 - race)), odd = 1;
+        if (uni() > spark) k = .07f;  // only squeezed and let go again
+        full = k;
+        left += turn * (1 + (.030f * idle + .012f + .01f * race) * nz() - .035f * (k - .8f));
+        if (left < 40) left = 40;
+        open_ += k * (1 + (.3f - 5 * lug) * load);
+        rise = expf(-1 / (SR * (.00009f + .00022f * uni())));  // the piston uncovers the port a little differently each time
+        jet = std::max(jet, k * (.8f + .4f * uni()));
+        gulpAt = turn * (.46f + .05f * nz());
+        if (uni() < .35f + .3f * idle) knockAt = (.0008f + .006f * uni()) * SR, knockIn = (.3f + .9f * uni() * uni()) * (.35f + .65f * idle);  // the clutch shoes and the slack chain, right after it
+      }
+      if (knockAt > 0 && --knockAt <= 0) knock += knockIn;
+      if (gulpAt > 0 && --gulpAt <= 0) gulpIn = .7f + .3f * uni();
+      const float a = nz(), b = nz();
+      // the port: the pressure is there within a quarter of a millisecond and gone after one or two, and the gas tears as long as it is fast
+      open_ *= rise;
+      port = port * fall + open_ * (1 - rise);
+      jet *= tear;
+      const float gas = port * 2.4f + a * (floor_ + jet * wind + port * .9f);
+      slow_ += (gas - slow_) * .055f;
+      // the muffler sends part of it back upside down
+      back += (pipe[(w - 43) & (PIPE - 1)] * .38f + pipe[(w - 101) & (PIPE - 1)] * .12f - back) * .5f;
+      const float ex = pipe[w++ & (PIPE - 1)] = gas * .25f + (gas - slow_) * 2.4f - back;  // what leaves a small hole is heard by its changes
+      // the carburettor gulps half a turn later
+      gulp += (gulpIn - gulp) * .06f;
+      gulpIn *= .985f;
+      // the chain: seven links a turn over a sprocket that is not quite round
+      link += step;
+      if (link >= 1) {
+        static const float gear[] = {1, .55f, .8f, 1.1f, .6f, .95f, .7f};
+        link -= 1, tooth = tooth == 6 ? 0 : tooth + 1, bite = gear[tooth] * (.5f + uni()) * chain;
+      }
+      bite *= blunt;
+      knock *= .955f;
+      const float rat = b * (bite * 2.8f + knock * 6.2f);
+      const float y = (ex * .45f + box[2].bp(ex) * 1.1f + box[3].bp(ex) * .75f) * high + box[0].bp(gas) * low + box[1].bp(gas) * 1.05f + inlet.bp(gulp * (1.6f + .9f * b)) * .55f +
+                      (steel[0].bp(rat) + steel[1].bp(rat) + steel[2].bp(rat)) * 1.1f + teeth.bp(rat) * .8f + hiss.bp(b) * (floor_ + .05f * chain) + meat.bp(a) * load * .5f * (.4f + bite);
+      dull += (tanhf((y + .06f * y * y) * loud) - dull) * .6f;  // an ear that is too close, and a housing that keeps the finest hiss to itself
+      x[i] = out * dull;
+    }
+  }
+};
+
 // ---- the noises of a fight, rendered once --------------------------------------
 // Every one is stacked the way a sound designer does it: the crack, the body under it, the machine that made it, and the small things that fall afterwards.
 // How much room is around it is left to the reverb. This also holds the second, better take of the city's guns, crashes, steps and blows.
@@ -51869,6 +51952,73 @@ struct Smith : Noises {
     }
   }
 
+  // Air that is torn once: a pressure wave no longer than a hair, and a scrap of noise behind it. bright: how near it is.
+  void snapAir(Wave &w, float at, float amp, float bright = 1) {
+    const float T = r.r(.00006f, .00030f) / bright, f = r.r(1900, 7600) * bright, d = r.r(500, 1700);
+    shock(w, at, T, amp);
+    puff(w, at, f, .5f, d, amp * r.r(.3f, .9f), .00005f);
+  }
+  // An arc fed by the mains: it dies at every zero of the current and strikes again as soon as the voltage has climbed high enough, 120 times a second and never
+  // twice at the same moment. The channel gets longer and shorter; now and then it breaks off for a few beats and comes back with a bang.
+  void arc(Wave &w, float at, float T, float amp, float fall, float miss = .06f) {
+    float reach = 1, back = 1;
+    int out_ = 0, half = 0;
+    for (float t = 0; t < T; t += 1 / 120.f, half++) {
+      reach += (r.r(.15f, 1.7f) - reach) * .4f;
+      if (out_ > 0) {
+        if (--out_ == 0) back = 1.9f;
+        continue;
+      }
+      if (r.chance(miss)) {
+        out_ = 1 + r.i(5);
+        continue;
+      }
+      const float a = amp * reach * back * expf(-t * fall) * (half & 1 ? .62f : 1);
+      back = 1;
+      float q = at + t + r.r(0, .0016f);
+      for (int k = 0, n = 1 + r.i(4); k < n; k++) {
+        const float g = k ? r.r(.15f, .7f) : 1;
+        snapAir(w, q, a * g);
+        q += r.r(.0003f, .0021f);
+      }
+    }
+  }
+  // Corona: small snaps that come when they like, only that the voltage has to be up, and it is 120 times a second. rate: how many a second at the start and at the end.
+  void corona(Wave &w, float at, float T, float rate0, float rate1, float amp0, float amp1) {
+    for (float t = 0; t < T;) {
+      const float u = t / T, q = r.f(), m = fabsf(osc((at + t) * 60)), a = lerp(amp0, amp1, u) * (.10f + .9f * q * q * q);  // many small ones, few big ones
+      if (r.f() < m * m * m) snapAir(w, at + t, a, r.r(1, 1.8f));
+      t += -logf(1 - .999f * r.f()) / lerp(rate0, rate1, u * u) * .42f;
+    }
+  }
+  // A pack of steel sheets in the field of a coil: 60 Hz pull them together 120 times a second, and they are not screwed tight. load: how much current at t.
+  template <class F> void iron(Wave &w, float at, float T, float amp, F load) {
+    static const float A[] = {.30f, 1, .34f, .80f, .30f, .62f, .26f, .46f, .20f, .32f, .14f, .24f};  // multiples of 60 Hz: the even ones lead
+    static const float H[] = {587, 1043, 1710, 2590, 3870}, G[] = {1.5f, 1.2f, 1.0f, .8f, .5f};
+    Svf s[5];
+    for (int k = 0; k < 5; k++) s[k].set(H[k] * r.r(.94f, 1.06f), 7);
+    float g[12], ph = r.f(), hit = 0, rub_ = 1, next = 0, L = 0;
+    for (float &q : g) q = r.r(.6f, 1.2f);
+    const size_t i0 = (size_t)(at * SR), n = (size_t)(T * SR);
+    for (size_t i = 0; i < n && i0 + i < w.size(); i++) {
+      const float t = i / SR;
+      if (i % 64 == 0) {
+        L = load(t);
+        for (float &q : g) q = clampf(q + .16f * nz(), .25f, 1.6f);
+      }
+      ph += 60 / SR;
+      ph -= floorf(ph);
+      float x = 0;
+      for (int k = 0; k < 12; k++) x += A[k] * g[k] * osc(ph * (k + 1) + .17f * k * k);
+      if ((next -= 1 / SR) < 0) next = 1 / 120.f * r.r(.90f, 1.10f), hit = 1, rub_ = r.r(.2f, 1.5f);
+      hit *= .990f;
+      const float y = tanhf(x * (.7f + 1.1f * L)), e = nz() * hit * rub_ * L;
+      float z = 0;
+      for (int k = 0; k < 5; k++) z += s[k].bp(e + .10f * (y - .4f * x)) * G[k];
+      w[i0 + i] += (y * .42f + z * 3.2f * (.3f + L)) * L * amp;
+    }
+  }
+
   // ---- the dead: a throat that is not looked after any more. Pulses that limp, folds that flap, breath and liquid in the way
   struct Throat {
     float dur, f0, f1, f2;  // pitch at the start, in the middle, at the end
@@ -51917,21 +52067,208 @@ struct Smith : Noises {
     }
     if (q.wetness > 0) wet(w, at + q.dur * .1f, q.dur * .85f, (int)(q.dur * 26 * q.wetness), amp * .20f * q.wetness, 190, 900);
   }
-  // Somebody who used to talk: the street's own speech machine, slow, with the growl laid over it afterwards.
-  void mumble(Wave &w, float at, const char *s, float hz, float size, float rate, float amp) {
-    Wave x(w.size(), 0.f);
-    sing(x, at, s, hz, size, 1, rate, .8f);
-    float ph = 0, ph2 = 0, m = 1e-6f, e = 0;
-    for (float v : x) m = std::max(m, fabsf(v));
-    for (size_t i = 0; i < x.size(); i++) {
-      ph += (hz * .5f + 3 * osc(ph2)) / SR;
-      ph2 += 5.3f / SR;
-      ph -= floorf(ph);
-      ph2 -= floorf(ph2);
-      const float v = x[i] / m;
-      e += (fabsf(v) - e) * .004f;
-      w[i] += tanhf((v * (.45f + .75f * (ph < .5f)) + nz() * e * .5f) * 2.6f) * amp;
+  // ---- a throat, built instead of drawn. Two vocal folds, each a heavy lower and a light upper lump on springs, that the breath throws apart and that slap shut again (after Steinecke
+  // and Herzel); one of them is slack, so they quarrel about the beat, double it, lose it and fall silent by themselves when the air gives out. Above them the false folds, which
+  // flap at about half the pace: that is the growl. Then a tube of some two dozen rings, 8 mm each, up to the lips: voice, breath and slime all have to go through it, so jaw and
+  // tongue move every resonance at once.
+  struct Soul {
+    int rings;                       // from the folds to the lips: 22 a man, 27 a giant, 19 a woman
+    float slack;                     // tension of one fold against the other: 1 healthy, under .6 they no longer agree
+    float growl, beat;               // how far the false folds close, how often in a turn of the pitch
+    float air, rasp;                 // breath at the folds, and what the root of the tongue scrapes off it
+    float phlegm, ragged, dark;      // bubbles; how much one turn differs from the next; 1 a bright voice, .1 a buried one
+    bool sucks = false;              // the air goes in: it hisses between tongue and teeth instead
+  };
+  struct Moan {
+    float dur, hz[5], push[5];  // pitch, and the pressure of the lungs, at five even moments: 1 talks, 2 shouts, under .3 the folds stand still and only air comes
+    int say[4];                 // the shapes the mouth goes through: 0 ah, 1 uh, 2 oh, 3 oo, 4 eh, 5 ih with the teeth bared, 6 shut, 7 the jaw hangs
+    float sip = 0;              // seconds of breath drawn before it
+  };
+  void gullet(Wave &w, float at, const Soul &q, const Moan &m, float amp) {
+    static const float V[8][10] = {{.35f, .32f, .9f, .40f, .35f, 1.2f, 2.9f, 6.0f, 5.0f, 4.8f}, {.30f, .30f, 1.1f, .8f, .8f, 1.3f, 2.4f, 3.0f, 2.2f, 1.9f},  // square centimetres, ten places from the folds to the lips
+                                   {.40f, .35f, 1.0f, .5f, .55f, 1.6f, 3.6f, 5.2f, 2.8f, 1.1f}, {.40f, .50f, 2.6f, 4.4f, 3.4f, 1.1f, .8f, 2.6f, 3.0f, .35f},
+                                   {.30f, .32f, 1.5f, 1.5f, 1.6f, 1.9f, 2.2f, 2.9f, 3.6f, 4.2f}, {.33f, .40f, 2.6f, 3.2f, 2.9f, 1.7f, 1.1f, 1.2f, 1.7f, 2.2f},
+                                   {.35f, .32f, 1.2f, .9f, .9f, 1.5f, 2.6f, 2.8f, 1.4f, .10f}, {.33f, .32f, .7f, .30f, .32f, 1.3f, 3.2f, 6.5f, 7.0f, 8.0f}};
+    enum { MOST = 28 };
+    const int N = std::min(q.rings, (int)MOST), back = N * (q.sucks ? 16 : 11) / 20;
+    const size_t i0 = (size_t)(at * SR), n = (size_t)(m.dur * SR);
+    float shape[4][MOST], bend[MOST] = {}, wob[10] = {}, up[2][MOST] = {}, down[2][MOST] = {};
+    for (int s = 0; s < 4; s++)
+      for (int j = 0; j < N; j++) {
+        const float x = 9.f * j / (N - 1);
+        const int c = std::min(8, (int)x);
+        shape[s][j] = sqrtf(lerp(V[m.say[s]][c], V[m.say[s]][c + 1], x - c));
+      }
+    const float kick = .01f + .05f * m.push[0], turn[3] = {r.r(.8f, 1.25f), r.r(.8f, 1.25f), r.r(.8f, 1.25f)}, turns = turn[0] + turn[1] + turn[2];
+    float x[4] = {kick, 0, kick * 1.2f, 0}, v[4] = {};  // left below, left above, right below, right above
+    float slack = q.slack, slackTo = slack, crack = 1, crackTo = 1, crackT = 0, shake = 0, lung = 0, hz = 0, pace = 0, ajar = .78f, blow = 0, mouth = 1;
+    float tight = 1, gust = 1, stuck = 0, flap = r.f(), flapHz = 1, flapBy = 0, film = 1, filmTo = 1, tilt = 0, was = 0, hiss = 0, hush = 0, lip = 0, pop = 0, popHz = 0, popK = 0, popPh = 0;
+    bool shut = true;
+    Svf chest;
+    chest.set(170, .8f);
+    for (size_t i = 0; i < n && i0 + i < w.size(); i++) {
+      const float u = (float)i / n;
+      if (i % 32 == 0) {
+        const int c = std::min(3, (int)(u * 4));
+        const float y = u * 4 - c;
+        if ((crackT -= 32 / SR) < 0) {  // his voice gives way, or finds itself again
+          crackT = r.r(.05f, .5f) / (.3f + q.ragged);
+          crackTo = r.chance(.3f * q.ragged) ? r.r(.62f, 1.30f) : r.r(1 - .10f * q.ragged, 1 + .06f * q.ragged);
+          slackTo = q.slack * r.r(1 - .2f * q.ragged, 1 + .2f * q.ragged);
+        }
+        crack += (crackTo - crack) * .10f, slack += (slackTo - slack) * .05f, shake = .93f * shake + .10f * nz();
+        lung = std::max(0.f, lerp(m.push[c], m.push[c + 1], smooth(0, 1, y))) * std::max(.2f, 1 + q.ragged * shake);
+        hz = lerp(m.hz[c], m.hz[c + 1], y) * crack * (1 + .10f * q.ragged * shake) * (.82f + .18f * std::min(1.4f, lung));
+        pace = hz / (147 * powf(slack, 1.15f)) * 1000 / SR;  // these folds beat 147 times a second when time runs as usual
+        ajar = .78f - .55f * smooth(.45f, .15f, lung), blow = smooth(0, .2f, lung);  // a throat that only breathes stands open, and nothing rings in it
+        float z = u * turns, area[MOST];
+        int s = 0;
+        while (s < 2 && z > turn[s]) z -= turn[s++];
+        z = smooth(.05f, .95f, z / turn[s]);
+        for (float &b : wob) b = .985f * b + .03f * nz();
+        for (int j = 0; j < N; j++) {
+          const float g = 9.f * j / (N - 1);
+          const int e = std::min(8, (int)g);
+          const float d = lerp(shape[s][j], shape[s + 1][j], z) * (1 + lerp(wob[e], wob[e + 1], g - e));
+          area[j] = d * d + .01f;
+          if (j) bend[j] = (area[j - 1] - area[j]) / (area[j - 1] + area[j]);
+        }
+        mouth = sqrtf(sqrtf(area[N - 1]));
+      }
+      // the folds, in centimetres, grams and thousandths of a second
+      const float P = .0085f * lung * gust, rest = .06f * smooth(.55f, .15f, lung) - .01f, a = rest + 1.4f * (x[0] + x[2]), b = rest + 1.4f * (x[1] + x[3]), open = std::max(0.f, std::min(a, b));
+      if (stuck > 0)
+        stuck -= 1 / SR;
+      else {
+        const float dt = pace * tight, lift = a > 0 ? .35f * P * (1 - (open / a) * (open / a)) : 0;
+        for (int s = 0; s < 4; s += 2) {
+          const float t = s ? slack : 1, c = t * .025f * (x[s] - x[s + 1]);
+          v[s] += dt * t * 8 * (lift - .02f * v[s] - t * .08f * x[s] - c - (a < 0 ? t * .0857f * a : 0));
+          v[s + 1] += dt * t * 40 * (-.02f * v[s + 1] - t * .008f * x[s + 1] + c - (b < 0 ? t * .00857f * b : 0));
+        }
+        for (int j = 0; j < 4; j++) x[j] += dt * v[j];
+      }
+      if (open > 0)
+        shut = false;
+      else if (!shut) {  // they meet. No turn is like the last, and sometimes they stick
+        shut = true;
+        tight = 1 + .11f * q.ragged * nz(), gust = 1 + .32f * q.ragged * nz();
+        if (r.chance(q.phlegm * .25f)) stuck = r.r(.002f, .02f) * q.phlegm;
+      }
+      if ((flap += hz * q.beat * flapHz / SR) >= 1) flap -= 1, flapHz = r.r(.75f, 1.3f), flapBy = q.growl * r.r(.45f, 1.1f);
+      const float f = flap < .62f ? sinf(PI * flap / .62f) : 0, gate = std::max(.03f, 1 - flapBy * f * f);
+      if (r.chance(q.phlegm * 30 / SR * lung)) popHz = r.r(240, 900), pop = r.r(.3f, 1) * std::min(1.f, .3f + lung), popK = expf(-r.r(70, 190) / SR), popPh = 0, filmTo = r.r(0, .6f);  // slime closes the way, then a bubble goes up in it
+      filmTo += (1 - filmTo) * .003f, film += (filmTo - film) * .02f;
+      const float flow = sqrtf(P * 1770) * open * gate * film;
+      tilt += (flow - tilt) * q.dark;
+      hiss += ((flow + sqrtf(lung) * .06f * gate) * blow * nz() - hiss) * .30f, hush += (hiss - hush) * .30f;
+      const float in = (tilt - was) * 9 + hush * q.air * .30f, scrape = hiss * q.rasp * .22f * gate;
+      was = tilt;
+      // one ring further, up and down
+      const float *U = up[i & 1], *D = down[i & 1];
+      float *Un = up[~i & 1], *Dn = down[~i & 1];
+      Un[0] = in + D[0] * (ajar - 1.2f * std::min(.4f, open));
+      for (int j = 1; j < N; j++) {
+        const float d = bend[j] * (U[j - 1] + D[j]);
+        Un[j] = (U[j - 1] - d) * .9945f;
+        Dn[j - 1] = (D[j] + d) * .9945f;
+      }
+      lip += (U[N - 1] - lip) * .55f;
+      Dn[N - 1] = -.88f * lip;
+      Un[back] += scrape, Dn[back] += scrape;
+      if (pop > .01f) {
+        popPh += popHz / SR, popHz *= 1.0002f, popPh -= floorf(popPh), pop *= popK;
+        const float y = osc(popPh) * pop * q.phlegm * .022f;
+        Un[N / 4] += y, Dn[N / 4] += y;
+      }
+      w[i0 + i] += (U[N - 1] * mouth * .5f + chest.lp(in) * .4f) * amp * std::min(1.f, std::min(i * .003f, (n - i) * .0005f));
     }
+  }
+  // A throat as wide as a sewer. No engine: the folds are too heavy to keep time, so every beat has its own length and weight, some do not come at all, and what one hears most is
+  // the wind over them. up, top, down: pitch when it starts, at its height, at the end. The mouth opens and shuts over it
+  void maw(Wave &w, float at, float dur, float up, float top, float down, float size, float amp) {
+    static const float O[3][5] = {{300, 640, 1500, 2350, 3300}, {720, 1130, 2150, 2900, 3700}, {420, 820, 1750, 2500, 3400}}, Q[] = {4.2f, 6, 7, 7, 7}, A[] = {1.0f, 1.25f, 1.0f, .7f, .45f};
+    Svf F[5], chest[2], low, wind;
+    chest[0].set(78, 2.2f), chest[1].set(151, 2.0f);
+    const size_t i0 = (size_t)(at * SR), n = (size_t)(dur * SR);
+    float ph = 0, T = 1 / up, hit = 1, side = -1, e = 0, push = 1, pushTo = 1, open = 0, wander = 0, storm = 0, stormTo = 0, br = 0, was = 0, flap = 0, fph = 0;
+    for (size_t i = 0; i < n && i0 + i < w.size(); i++) {
+      const float u = (float)i / n;
+      if (i % 32 == 0) {
+        open = smooth(.02f, .19f, u) * smooth(1.02f, .60f, u);
+        const float k = clampf(open * 1.15f, 0, 1);
+        for (int q = 0; q < 5; q++) {
+          const float a = lerp(O[u < .4f ? 0 : 2][q], O[1][q], k);
+          F[q].set(a * size * (1 + .03f * wander), Q[q]);
+        }
+        low.set(600 + 5200 * open, .6f), wind.set((900 + 900 * open) * size, .6f);
+        wander = clampf(wander + .07f * nz(), -1, 1) * .995f;
+        if (r.chance(.030f)) pushTo = r.r(.35f, 1.3f);
+        push += (pushTo - push) * .07f;
+        if (r.chance(.010f)) stormTo = r.chance(.5f) ? r.r(.5f, 1) : r.r(0, .3f);  // now and then the folds lose each other altogether
+        storm += (stormTo - storm) * .06f;
+        e = powf(smooth(0, .07f, u), .7f) * powf(smooth(1, .50f, u), 1.2f) * push;
+      }
+      ph += 1 / (T * SR);
+      if (ph >= 1) {
+        ph -= 1;
+        const float f = (u < .30f ? lerp(up, top, smooth(0, .30f, u)) : lerp(top, down, smooth(.30f, .95f, u))) * (1 + .05f * wander) * (.85f + .15f * push);
+        T = 1 / f * (1 + (.03f + .17f * storm) * nz() + .05f * side);
+        side = -side;
+        hit = std::max(0.f, 1 + (.16f + .50f * storm) * nz() + .28f * side);
+        if (r.chance(.05f + .10f * storm)) hit *= .15f;
+      }
+      const float o = ph < .46f ? .5f - .5f * cosf(PI * ph / .46f) : ph < .62f ? cosf(PI * .5f * (ph - .46f) / .16f) : 0, x = nz();
+      br = br * .82f + x * .18f;
+      fph += (.37f / T) * (1 + .5f * wander) / SR;  // the flaps above the folds beat against them, a little slower than every other time
+      fph -= floorf(fph);
+      flap = osc(fph);
+      const float d = ((o - was) * SR * T * .20f - .35f * o) * hit * (1 - .55f * flap * flap);
+      was = o;
+      const float s = tanhf((d + x * (.10f + .75f * o * hit) * (.35f + .55f * storm) + br * .3f) * (1.1f + 1.4f * open));
+      float y = 0;
+      for (int q = 0; q < 5; q++) y += F[q].bp(s) * A[q];
+      y += (chest[0].bp(s + br * 2) * .9f + chest[1].bp(s) * .45f) + wind.bp(x) * .30f * (.3f + o);
+      w[i0 + i] += low.lp(tanhf(y * 1.1f)) * e * amp;
+    }
+  }
+  // The dead talk. The machine that says the words only shows the mouth what to do; the voice is a groan out of the throat above. In eighteen bands: what the words do there, the groan does.
+  // under: how much of the bare groan runs beneath
+  void mutter(Wave &w, float at, const Wave &words, const Wave &groan, float under) {
+    float m = 1e-6f, g = 1e-6f;
+    for (float v : words) m = std::max(m, fabsf(v));
+    for (float v : groan) g = std::max(g, fabsf(v));
+    const size_t i0 = (size_t)(at * SR), n = std::min(std::min(words.size(), groan.size()), w.size() - i0);
+    const float fast = 1 - expf(-1 / (.007f * SR)), slow = 1 - expf(-1 / (.055f * SR));
+    Wave air(n);
+    for (float &v : air) v = nz() * .035f;
+    for (int b = 0; b < 18; b++) {
+      const float f = 150 * powf(6200 / 150.f, b / 17.f), hiss = smooth(1800, 5000, f), soft = 1 - .3f * smooth(3000, 4800, f);
+      Svf s0, s1, v0, v1;
+      s0.set(f, 3.6f), s1.set(f, 3.6f), v0.set(f, 3.6f), v1.set(f, 3.6f);
+      float es = 0, ev = 0;
+      for (size_t i = 0; i < n; i++) {
+        const float a = s1.bp(s0.bp(words[i] / m)), c = v1.bp(v0.bp(groan[i] / g + air[i] * (1 + 2 * hiss)));
+        es += (fabsf(a) - es) * fast, ev += (fabsf(c) - ev) * slow;
+        w[i0 + i] += c / (ev + .0015f) * es * soft;
+      }
+    }
+    for (size_t i = 0; i < n; i++) w[i0 + i] += groan[i] / g * under;
+  }
+  void moan(Wave &w, float at, const Soul &q, Moan m, float k = 1) {  // the same person never does it twice the same way
+    for (float &f : m.hz) f *= k * r.r(.96f, 1.04f);
+    if (m.sip > 0) {
+      Soul b = q;
+      b.rings -= 1, b.slack = 1, b.growl = .5f, b.beat = .45f, b.air = 4, b.rasp = 3, b.phlegm *= .5f, b.ragged = .8f, b.dark = .3f, b.sucks = true;
+      gullet(w, at, b, {m.sip, {60, 70, 80, 90, 70}, {0, .11f, .19f, .27f, .1f}, {6, 1, 4, 2}}, .5f);
+      m.push[0] *= .5f;  // the chest turns round while the last of it still goes in, and the folds need a moment to find each other
+    }
+    gullet(w, at + m.sip * .9f, q, m, 1);
+  }
+  void utter(Wave w, float press, float peak, float edge = 0, float echo = 0) {  // edge: what carries down a tunnel
+    bump(w, 2900, .8f, edge), level(w, 1), squash(w, press), lopass(w, 5600, .6f);  // nothing that comes out of a chest hisses like a tyre
+    if (echo > 0) room(w, echo);
+    put(std::move(w), peak);
   }
 
   // Brass on tile, or a plastic hull: it hops, and at the end it rolls.
@@ -51955,6 +52292,112 @@ struct Smith : Noises {
       gap *= r.r(.52f, .74f);
       a *= r.r(.48f, .74f);
       if (gap < .012f) break;
+    }
+  }
+  // Things that touch, and what they are made of. A clean ping is a bell; a real part is touched many times, by something that is not flat, and all of it rings the same body.
+  // So the touches are written into a track of their own (tap, drag), and that track then goes through the modes of the thing (body), once for all of them.
+  struct Mode {
+    float f, decay, amp;
+  };
+  void tap(Wave &x, float at, float T, float amp) {  // a push of T seconds: the harder the two are, the shorter, and the brighter what it wakes
+    const int n = std::max(2, (int)(T * SR));
+    const size_t i0 = (size_t)(at * SR);
+    for (int i = 0; i < n && i0 + i < x.size(); i++) x[i0 + i] += amp * sinf(PI * (i + .5f) / n) * (1 + .8f * nz()) * 1.57f / n;
+  }
+  void chatter(Wave &x, float at, float T, float amp, int n, float spread) {  // one blow, and the handful of small ones that belong to it
+    tap(x, at, T, amp);
+    for (int k = 0; k < n; k++) {
+      const float u = r.f();
+      tap(x, at + .0006f + spread * u, T * r.r(.4f, .9f), amp * r.r(.15f, .65f) * (1 - .6f * u));
+    }
+  }
+  void drag(Wave &x, float at, float d, float rate0, float rate1, float T, float amp) {  // two parts slide on each other: a crowd of small catches, thicker and thinner
+    float g = 1;
+    for (float t = at; t < at + d;) {
+      const float u = (t - at) / d;
+      g += (r.r(0, 1.9f) - g) * .12f;
+      tap(x, t, T * r.r(.5f, 1.6f), amp * g * r.r(.1f, 1) * std::min(1.f, u * 6) * std::min(1.f, (1 - u) * 8));
+      t -= logf(1 - .999f * r.f()) / lerp(rate0, rate1, u);
+    }
+  }
+  void strew(Mode *m, int n, float lo, float hi, float d0, float d1, float tilt) {  // n modes over a band, none of them a relative of another. Wood: the high ones go first. Steel: they all go together
+    for (int k = 0; k < n; k++) {
+      const float u = (k + r.f()) / n;
+      m[k] = {lo * powf(hi / lo, u), d0 * powf(d1 / d0, u) * r.r(.75f, 1.35f), powf(hi / lo, u * tilt) * r.r(.35f, 1) * (r.chance(.5f) ? 1 : -1)};
+    }
+  }
+  // The modes answer to how fast the push changes, as air does: a slow push makes no sound of its own.
+  void body(Wave &w, const Wave &x, const Mode *m, int n, float amp, float from = 0, float to = 9, float p = 1) {
+    const size_t i0 = (size_t)(from * SR) + 1, end = std::min(std::min(w.size(), x.size()), (size_t)(to * SR));
+    size_t still = end;
+    while (still > i0 && x[still - 1] == 0) still--;
+    for (int k = 0; k < n; k += 4) {  // four at a time, for they do not wait for each other
+      float c[4] = {}, d[4] = {}, g[4] = {}, y1[4] = {}, y2[4] = {}, slow = 1e6f;
+      for (int j = 0; j < 4 && k + j < n; j++) {
+        const Mode &o = m[k + j];
+        const float a = TAU * std::min(o.f * p, 19000.f) / SR, q = expf(-o.decay / SR);
+        c[j] = 2 * q * cosf(a), d[j] = q * q, g[j] = o.amp * amp * cosf(a / 2), slow = std::min(slow, o.decay);
+      }
+      const size_t i1 = std::min(end, still + (size_t)(6.9f / slow * SR));
+      for (size_t i = i0; i < i1; i++) {
+        const float e = x[i] - x[i - 1];
+        float s = 0;
+        for (int j = 0; j < 4; j++) {
+          const float y = c[j] * y1[j] - d[j] * y2[j] + e * g[j];
+          y2[j] = y1[j], y1[j] = y, s += y;
+        }
+        w[i] += s;
+      }
+    }
+  }
+  void clash(Wave &w, float at, float T, int n, float lo, float hi, float decay, float amp) {  // not one blow but a scuffle: corners meet one after the other, each with a colour of its own
+    for (int k = 0; k < n; k++) {
+      const float u = k ? r.f() : 0, f = lo * powf(hi / lo, k ? r.f() : .6f);
+      puff(w, at + T * u * u, f, r.r(.5f, 1.3f), decay * r.r(.7f, 1.6f), amp * (k ? r.r(.25f, .8f) * (1 - .5f * u) : 1), .00005f);
+    }
+  }
+  void grit(Wave &w, float at, float T, int n, float amp, float lo = 2200, float hi = 7500) {  // crumbs of glaze and mortar: ticks without a note, most of them early
+    for (int k = 0; k < n; k++) {
+      const float u = r.f();
+      puff(w, at + T * u * u, r.r(lo, hi), r.r(.8f, 2.2f), r.r(500, 1500), amp * r.r(.1f, 1) * r.r(.3f, 1) * (1 - .6f * u), .00005f);
+    }
+  }
+  // An empty case of brass. Its mouth is a thin ring: many high modes in pairs. In the air it rings, every touch of the floor chokes it and strikes it somewhere else.
+  void brass(Wave &w, float at, float f0, float amp, int hops) {
+    float t[40], a[40], gap = r.r(.105f, .170f), v = amp;
+    int n = 0;
+    for (; n < hops; n++) {
+      t[n] = at, a[n] = v * r.r(.75f, 1.15f);
+      if (n && r.chance(.45f) && n + 1 < hops) t[n + 1] = at + r.r(.006f, .019f), a[n + 1] = v * r.r(.25f, .6f), n++;  // the other end comes down after the first
+      at += gap * r.r(.85f, 1.15f), gap *= r.r(.56f, .78f), v *= r.r(.56f, .80f);
+    }
+    for (float d = r.r(.024f, .034f); n < 40 && at < w.size() / SR - .03f; n++) t[n] = at, a[n] = v * r.r(.25f, 1), at += d * r.r(.6f, 1.4f), d *= r.r(.86f, .96f), v *= .86f;  // it whirls on its rim
+    static const float F[] = {1, 1.021f, 1.31f, 1.62f, 1.66f, 2.07f, 2.58f, 3.24f}, A[] = {.34f, .30f, .46f, .46f, .40f, .35f, .26f, .16f};
+    float c[8], d[8], g[8], y1[8] = {}, y2[8] = {};
+    for (int k = 0; k < 8; k++) {
+      const float o = TAU * std::min(f0 * F[k] * r.r(.985f, 1.015f), 18000.f) / SR, q = expf(-r.r(70, 110) * (1 + .10f * k) / SR);
+      c[k] = 2 * q * cosf(o), d[k] = q * q, g[k] = A[k] * sinf(o);
+    }
+    for (int b = 0; b < n; b++) {
+      const size_t i0 = (size_t)(t[b] * SR), i1 = std::min(w.size(), b + 1 < n ? (size_t)(t[b + 1] * SR) : w.size());
+      float in[8];
+      for (int k = 0; k < 8; k++) {
+        const float hold = r.r(.05f, .4f);
+        y1[k] *= hold, y2[k] *= hold, in[k] = a[b] * g[k] * r.r(.15f, 1.1f);
+      }
+      for (size_t i = i0; i < i1; i++) {
+        const float e = i == i0 ? 1 : i < i0 + 14 ? .35f * nz() : 0;
+        float s = 0;
+        for (int k = 0; k < 8; k++) {
+          const float y = c[k] * y1[k] - d[k] * y2[k] + e * in[k];
+          y2[k] = y1[k], y1[k] = y, s += y;
+        }
+        w[i] += s;
+      }
+    }
+    for (int b = 0; b < n; b++) {  // the floor's share of it
+      puff(w, t[b], r.r(5200, 9000), .5f, 1500, a[b] * .42f, .00005f);
+      if (a[b] > .02f) puff(w, t[b], r.r(1700, 2600), .8f, 700, a[b] * .34f, .0001f);
     }
   }
   void gun(Wave &w, float T, float crack, float body, float bodyHz, float bodyDecay, float lowHz, float low, float g) {
@@ -52039,11 +52482,13 @@ std::vector<Wave> Smith::below(int kind) {
     case SX_PISTOL9:
       for (int v = 0; v < 4; v++) {
         Wave w = len(.62f);
-        gun(w, .00045f, 1.1f, 1, 980, 58, 98, .80f, 1.7f);
+        static const float T[] = {.00057f, .00048f, .00064f, .00054f}, B[] = {980, 1120, 860, 1030}, C[] = {1.20f, 1.34f, 1.10f, 1.26f}, L[] = {92, 101, 86, 96};  // no two loads burn alike
+        gun(w, T[v], C[v], 1, B[v], 35 + 3 * v, L[v], 1.04f, 2.3f);
         Wave m = len(.62f);
-        air(m, .004f, .30f, .30f, .8f);
-        clack(m, .041f + .003f * v, 1.12f, .13f);
-        clack(m, .069f + .004f * v, .92f, .17f);
+        thump(m, .003f, 150, L[v] * .62f, 40, 26, .46f);
+        roar(m, .003f, 5200, 420, 15, 8.2f, 1.08f, .85f);  // the hall answers in lumps
+        puff(m, .004f, 170, .5f, 14, .30f, .003f), puff(m, .004f, 640, .5f, 18, .24f, .003f);
+        clash(m, .036f + .008f * r.f(), .030f, 6, 1500, 6500, 420, .03f);  // the slide: hardly to be heard behind the bang, and it must not ring
         lay(w, 0, m);
         put(std::move(w), .97f);
       }
@@ -52073,24 +52518,32 @@ std::vector<Wave> Smith::below(int kind) {
         put(std::move(w), 1);
       }
       break;
-    case SX_RACK:
-      for (int v = 0; v < 3; v++) {
-        Wave w = len(.62f);
-        const float b = .012f, f = .20f + .02f * v;
-        clack(w, b, 1.1f, .35f, .7f);
-        rub(w, b + .004f, .085f, 900, 1900, .55f);
-        clack(w, b + .088f, .72f, .95f, 1.3f);
-        ping(w, b + .088f, 236, 48, .5f);
-        ping(w, b + .088f, 512, 60, .28f);
-        rub(w, f, .075f, 1900, 950, .5f);
-        clack(w, f + .078f, .82f, 1.15f, 1.2f);
-        clack(w, f + .089f, 1.3f, .55f);
-        ping(w, f + .078f, 205, 42, .7f);
-        ping(w, f + .078f, 470, 60, .3f);
-        squash(w, 1.5f);
+    case SX_RACK: {
+      Mode back[14], home[16];
+      strew(back, 14, 980, 10500, 550, 800, .20f), strew(home, 16, 560, 9500, 440, 630, .16f);  // steel in a fist: many modes, all of them dead within a few ms
+      for (int v = 0; v < 3; v++) {  // the times are those of the hand on the pump: back at .14, home at .36
+        Wave w = len(.62f), x = len(.62f);
+        const float b = .128f + .008f * v, g = b + r.r(.072f, .088f), h = .345f + .010f * v;
+        chatter(x, .002f, .0002f, .20f, 4, .014f);
+        drag(x, .030f, b - .032f, 200, 1100, .00012f, .054f);
+        chatter(x, b, .00015f, 1, 5, .009f), chatter(x, b + r.r(.016f, .024f), .00012f, .34f, 3, .010f);
+        tap(x, b + r.r(.034f, .050f), .0002f, .12f);
+        body(w, x, back, 14, .58f, 0, g, r.r(.98f, 1.02f));
+        std::fill(x.begin(), x.end(), 0.f);
+        chatter(x, g, .0002f, .10f, 2, .008f);
+        drag(x, g + .012f, h - g - .016f, 250, 1300, .00015f, .058f);
+        chatter(x, g + r.r(.050f, .066f), .00015f, .26f, 3, .009f);  // the next shell is lifted
+        chatter(x, h, .0002f, 1.35f, 6, .008f), chatter(x, h + r.r(.012f, .018f), .00015f, .65f, 4, .008f);  // shut, and the lock behind it
+        for (int k = 0; k < 5; k++) tap(x, h + .034f + .11f * r.f(), .0002f, r.r(.03f, .12f));
+        body(w, x, home, 16, .53f, g, .62f, r.r(.98f, 1.02f));
+        rub(w, .020f, b - .024f, 1500, 3400, .05f, .98f), rub(w, b - .064f, .060f, 2100, 4600, .09f, .98f);  // the hand gets faster on the way
+        rub(w, g + .008f, h - g - .014f, 3400, 1700, .05f, .98f), rub(w, h - .070f, .064f, 2900, 1900, .10f, .98f);
+        clash(w, b, .016f, 8, 700, 6500, 260, 1.45f), puff(w, b, 420, .5f, 120, 1, .0004f), puff(w, b, 210, .8f, 75, 1.2f, .0006f);
+        clash(w, h, .024f, 11, 520, 5200, 210, 1.7f), puff(w, h, 230, .6f, 80, 2.1f, .0006f), puff(w, h, 150, .8f, 60, 2.4f, .0008f);  // three kilos of gun behind it
+        squash(w, 1.1f);
         put(std::move(w), .85f);
       }
-      break;
+    } break;
     case SX_SHELLIN:
       for (int v = 0; v < 4; v++) {
         Wave w = len(.30f);
@@ -52138,15 +52591,21 @@ std::vector<Wave> Smith::below(int kind) {
         put(std::move(w), .8f);
       }
       break;
-    case SX_DRYFIRE:
-      for (int v = 0; v < 2; v++) {
-        Wave w = len(.16f);
-        clack(w, .001f, 1.6f, .8f, .7f);
-        ping(w, .001f, 410, 110, .35f);
-        clack(w, .034f, 2.0f, .25f, .7f);
+    case SX_DRYFIRE: {
+      Mode m[12];
+      strew(m, 12, 1900, 13000, 560, 710, .12f);
+      for (int v = 0; v < 2; v++) {  // the trigger gives, the hammer falls, and everything on the gun that is loose says so
+        Wave w = len(.16f), x = len(.16f);
+        const float h = .009f + .003f * v;
+        chatter(x, .001f, .0001f, .34f, 2, .003f);
+        chatter(x, h, .0001f, 1, 6, .007f);
+        for (int k = 0; k < 4; k++) tap(x, h + .010f + .045f * r.f(), .0001f, r.r(.04f, .18f));
+        body(w, x, m, 12, .075f, 0, .16f, 1 - .03f * v);
+        clash(w, .001f, .003f, 2, 3000, 8000, 1300, .3f), clash(w, h, .008f, 6, 2200, 9000, 400, 1), puff(w, h, 800, .6f, 380, .5f, .0002f);
+        squash(w, 1.1f);
         put(std::move(w), .55f);
       }
-      break;
+    } break;
     case SX_LAUNCH:
       for (int v = 0; v < 2; v++) {
         Wave w = len(2.1f);
@@ -52189,136 +52648,204 @@ std::vector<Wave> Smith::below(int kind) {
         put(std::move(w), 1);
       }
       break;
+    // Six contactors in a row put the third rail's current on a coil. The pitch of the mains does not rise, whatever is done to it: there is more of it, it gets
+    // rougher, and what holds it begins to leak. The shot comes at .72 s, and the mixer ends this one there (Cave::volt)
     case SX_RAILCHARGE:
       for (int v = 0; v < 2; v++) {
-        Wave w = len(1.3f);
-        float p = 0, p2 = 0, p3 = 0;
-        Svf s;
+        Wave w = len(1.3f), m = len(1.3f);
+        static const float on[2][6] = {{.0007f, .148f, .287f, .391f, .528f, .612f}, {.0007f, .183f, .269f, .402f, .479f, .633f}};
+        auto load = [&](float t) {
+          float L = 0;
+          for (float q : on[v])
+            if (t > q) L += (1 - expf(-(t - q) * 30)) / 6 + .30f * expf(-(t - q) * 26) * std::min(1.f, (t - q) * 300);  // each one takes a gulp first
+          return L * smooth(1.28f, 1.19f, t);
+        };
+        iron(w, 0, 1.3f, 1, [&](float t) { return .12f * smooth(1.27f, 1.18f, t) + .88f * load(t); });
+        // the insulation sings: narrow bands of noise close together, a little higher as it heats up
+        static const float F[] = {1510, 1735, 2140, 2390, 3180};
+        Svf s[5];
+        float j[5] = {}, a = 0;
         for (size_t i = 0; i < w.size(); i++) {
-          const float t = i / SR, u = std::min(1.f, t / 1.16f), f = 150 * powf(17.f, u * u * .5f + u * .5f);
-          p += f / SR, p2 += f * 1.506f / SR, p3 += 60 / SR;
-          p -= floorf(p), p2 -= floorf(p2), p3 -= floorf(p3);
-          if (i % 32 == 0) s.set(f * 2.2f + 300, 5);
-          const float hum_ = tanhf(5 * osc(p3) + 2.2f * osc(p3 * 2 + .1f));
-          w[i] = (osc(p + .22f * osc(p2) * u) * .5f + s.bp(p - .5f + nz() * .4f * u) * .7f + hum_ * .34f * (1 - .4f * u)) * (.25f + .75f * u) * smooth(0, .05f, t) *
-                 smooth(1.29f, 1.18f, t);
+          const float t = i / SR;
+          if (i % 32 == 0) {
+            a = load(t), a = .55f * a * a * smooth(.12f, .6f, t);
+            for (int k = 0; k < 5; k++) j[k] = clampf(j[k] * .98f + .1f * nz(), -1, 1), s[k].set(F[k] * (1 + .06f * std::min(1.f, t) + .008f * j[k]), 26);
+          }
+          const float x = nz() * (.35f + .65f * fabsf(osc(t * 60)));
+          for (int k = 0; k < 5; k++) m[i] += s[k].bp(x) * (.6f + .6f * j[(k + 2) % 5]) * a;
         }
-        crackle(w, .25f, 1.0f, 60, .7f);
-        for (int k = 0; k < 26; k++) puff(w, 1.15f * sqrtf(r.f()), r.r(2500, 7000), .8f, 300, r.r(.1f, .5f));
-        squash(w, 1.4f);
+        lay(w, 0, m, 1.6f);
+        corona(w, .06f, .66f, 24, 520, .8f, 2.6f);
+        corona(w, .72f, .54f, 520, 380, 2.6f, 2.2f);
+        arc(w, .40f, .80f, .55f, -1.1f, .22f);
+        for (int k = 0; k < 6; k++) {  // the contactors themselves, a fist of copper each
+          const float t = on[v][k], g = r.r(.8f, 1.2f), p = r.r(.62f, .86f);
+          clack(w, t, p, 1.5f * g, .7f);
+          clack(w, t + r.r(.008f, .014f), p * 1.3f, .7f * g, .5f);  // it bounces
+          puff(w, t, 210, .7f, 60, 1.6f * g, .0006f);
+          ping(w, t, r.r(118, 140), 62, .9f * g);
+          snapAir(w, t + .002f, 1.3f * g);
+        }
+        squash(w, 1.1f);
         put(std::move(w), .75f);
       }
       break;
-    case SX_RAILSHOT:
+    case SX_RAILSHOT:  // a lightning that is two metres away
       for (int v = 0; v < 3; v++) {
         Wave w = len(1.7f);
-        for (int k = 0; k < 9; k++) shock(w, k ? .045f * r.f() * r.f() : 0, r.r(.0003f, .0012f), k ? r.r(.4f, 1.3f) : 2);
-        puff(w, 0, 5200, .35f, 60, 2.2f);
-        puff(w, 0, 1500, .5f, 34, 1.7f);
-        thump(w, 0, 260, 44, 18, 5.5f, 1.8f);
-        float p = 0, q = 0;
-        for (size_t i = 0; i < w.size(); i++) {
-          const float t = i / SR, f = 90 + 5200 * expf(-t * 19);
-          p += f / SR, q += 119.3f / SR;
-          p -= floorf(p), q -= floorf(q);
-          w[i] += osc(p + .9f * osc(q * 3) + .3f * nz()) * (1.0f * expf(-t * 11) + .16f * expf(-t * 3.2f)) + tanhf(6 * osc(q)) * .22f * expf(-t * 3.4f) * std::min(1.f, t * 60);
+        shock(w, 0, .0011f, 2.6f), shock(w, 0, .00022f, 1.8f);
+        for (int k = 0; k < 30; k++) {  // the channel is crooked: every bend of it arrives by itself
+          const float q = r.f(), t = .0006f + .034f * q * q, a = r.r(.3f, 1.5f) * (1 - .65f * q);
+          shock(w, t, r.r(.0001f, .0009f), a);
         }
-        squash(w, 2.0f);
-        crackle(w, .02f, 1.3f, 170, .9f);
-        crackle(w, .3f, 1.3f, 40, .5f);
+        puff(w, 0, 6400, .35f, 95, 2.0f), puff(w, 0, 2300, .4f, 48, 1.9f), puff(w, .0006f, 640, .45f, 14, 2.4f, .0006f), puff(w, .002f, 112, .6f, 9.5f, 3.0f, .003f);
+        thump(w, .001f, 172, 47 + 3.f * v, 40, 15, 1.0f);
+        squash(w, 1.2f);
+        for (size_t i = 0; i < w.size(); i++) w[i] *= .72f + .28f * expf(-(float)i / (.009f * SR));  // the front stands out, the rest of the bang comes behind it
+        Wave m = len(1.7f);
+        for (int b = 0; b < 7; b++) {  // branches: each one tears off with a crack and runs out in crumbs
+          const float t = .03f + .55f * powf(r.f(), 1.4f), a = 1.5f * expf(-t * 2.4f) * r.r(.5f, 1), f = r.r(900, 2400);
+          shock(m, t, r.r(.0003f, .0008f), a);
+          puff(m, t, f, .5f, r.r(60, 130), a * 1.1f, .0001f);
+          corona(m, t, r.r(.03f, .12f), 700, 90, a, a * .4f);
+        }
+        corona(m, .02f, 1.45f, 420, 9, 1.3f, .16f);
+        Wave c = len(1.7f);
+        arc(c, .022f, 1.3f, 1.4f, 1.9f, .09f);
+        Wave d = c;
+        lopass(d, 340, .9f), lopass(d, 520);  // the belly of it: the same strikes as the walls and the ribs get them
+        lay(m, 0, c, .8f), lay(m, .0013f, d, 3.4f);
+        // two feet of rail have been hit with a hammer from inside
+        const float p = r.r(.97f, 1.03f);
+        for (auto &q : {vec3{231, 9, .34f}, vec3{637, 13, .30f}, vec3{1248, 17, .24f}, vec3{2064, 24, .17f}, vec3{3080, 34, .10f}}) ping(m, .0004f, q.x * p, q.y, q.z), ping(m, .0004f, q.x * p * 1.013f, q.y * 1.2f, q.z * .6f);
+        Svf o;
+        o.set(7600, .8f);
+        float g = 1;
+        for (size_t i = 0; i < m.size(); i++) {  // burnt air
+          const float t = i / SR;
+          if (i % 48 == 0) g += (r.r(0, 1.7f) - g) * .4f;
+          m[i] += o.bp(nz()) * g * .34f * smooth(.01f, .09f, t) * expf(-t * 2.7f);
+        }
+        const float t = r.r(.19f, .26f);  // and the contactors fall off
+        clack(m, t, .7f, .5f, .7f), clack(m, t + .031f, .84f, .34f, .6f), puff(m, t, 220, .7f, 60, .6f);
+        lay(w, 0, m, 1);
+        squash(w, .72f, .05f);
         put(std::move(w), 1);
       }
       break;
-    case SX_ARC:
+    case SX_ARC:  // where it goes in: a crack with a fist behind it, then the mains hangs on for a moment, and the metal spits
       for (int v = 0; v < 5; v++) {
-        Wave w = len(.40f + .05f * v);
-        shock(w, 0, .0003f, 1.4f);
-        puff(w, 0, 4800, .5f, 90, 1.2f);
-        crackle(w, 0, .36f + .05f * v, 330 - 40 * v, 1.5f);
-        float q = 0;
-        for (size_t i = 0; i < w.size(); i++) {
-          const float t = i / SR;
-          q += 120 / SR;
-          w[i] += tanhf(5 * osc(q) + 3 * nz()) * .16f * expf(-t * 9);
+        Wave w = len(.40f + .05f * v), m = w;
+        shock(w, 0, .0008f, 2.0f), shock(w, 0, .0002f, 1.3f);
+        for (int k = 0; k < 9; k++) {
+          const float q = r.f(), a = r.r(.3f, 1.1f) * (1 - .6f * q);
+          shock(w, .0005f + .013f * q * q, r.r(.0001f, .0006f), a);
         }
-        squash(w, 1.6f);
+        puff(w, 0, 3100 + 260 * v, .4f, 95, 1.5f), puff(w, .0003f, 760 + 45 * v, .5f, 46, 1.7f, .0005f), puff(w, .001f, 190, .6f, 34, 1.3f, .001f);
+        thump(w, .001f, 165, 68 + 4 * v, 70, 40, .5f);
+        squash(w, 1.4f);
+        for (size_t i = 0; i < w.size(); i++) w[i] *= .6f + .4f * expf(-(float)i / (.006f * SR));
+        arc(m, .014f + .003f * v, .27f + .05f * v, 1.9f, 2.6f, .05f);
+        Wave d = m;
+        lopass(d, 520, .9f);
+        lay(w, 0, m, 1.1f), lay(w, .0009f, d, 2.4f);
+        corona(w, .01f, .37f + .05f * v, 420, 60, 1.3f, .5f);
+        for (float f : {523.f, 1187.f, 2210.f}) ping(w, .0003f, f * r.r(.9f, 1.1f), 40 + f * .02f, .22f);  // the thing that was hit
+        squash(w, 1.9f, .06f);
         put(std::move(w), .8f);
       }
       break;
     // ---- the saw and the bat
-    case SX_SAWBITE:
+    case SX_SAWBITE:  // the chain in meat. There is no note in it: it grabs, shreds, slaps, meets a bone, and throws what it has torn off at the wall
       for (int v = 0; v < 4; v++) {
         Wave w = len(.62f);
-        Svf a, b, c;
-        float p = 0, g = 1, tg = 1;
-        for (size_t i = 0; i < w.size(); i++) {
-          const float t = i / SR, u = t / .6f;
-          if (i % 32 == 0) {
-            if (r.chance(.12f)) tg = r.r(.3f, 1.5f);
-            g += (tg - g) * .3f;
-            a.set(620 + 260 * g, 1.6f), b.set(1750 + 500 * g, 1.4f), c.set(210, 1.2f);
-          }
-          p += (128 - 26 * g) / SR;
-          p -= floorf(p);
-          const float x = nz(), m = p < .4f ? 1.f : .25f;
-          w[i] = (a.bp(x * m) * 1.7f + b.bp(x * m) * .8f + c.bp(p < .15f ? 1.f : 0.f) * 2.2f) * g * smooth(0, .03f, u) * smooth(1, .75f, u);
+        float grab[14];
+        for (float &g : grab) g = r.chance(.22f) ? r.r(.25f, .5f) : r.r(.7f, 1.25f);
+        auto pull = [&](float t) {
+          const float q = std::min(t / .046f, 12.99f), u = q - floorf(q);
+          return lerp(grab[(int)q], grab[(int)q + 1], smooth(.55f, 1, u)) * smooth(.62f, .40f, t);
+        };
+        puff(w, 0, 1300, .5f, 90, .6f, .0003f);
+        puff(w, 0, 420, .6f, 45, .7f, .0006f);
+        thump(w, .001f, 165, 62, 60, 26, .42f);
+        for (float t = .004f; t < .55f; t += r.r(.0018f, .0070f)) {  // shreds
+          const float f = 380 * powf(9, r.f()), a = r.f();
+          puff(w, t, f, r.r(.6f, 1.5f), r.r(120, 420), pull(t) * (.17f + 1.35f * a * a), r.r(.0003f, .002f));
         }
-        squash(w, 1.9f);
-        wet(w, .03f, .5f, 26, .28f, 200, 1100);
-        squelch(w, .02f, .55f, .8f, 1300, 380);
-        for (int k = 0; k < 3; k++) snap(w, .08f + .4f * r.f(), .4f, r.r(.8f, 1.3f), 4);
+        for (float t = .020f; t < .52f; t += r.r(.022f, .062f)) {  // what is left of him slaps against the bar
+          const float a = pull(t) * r.r(.35f, 1);
+          thump(w, t, r.r(110, 190), r.r(50, 82), 70, r.r(40, 72), r.r(.19f, .43f) * a);  // mostly noise: a clean falling sine by itself would be a drum
+          puff(w, t, r.r(140, 460), .7f, r.r(50, 90), 1.05f * a, .001f);
+        }
+        const float bone = r.r(.07f, .30f), T = r.r(.05f, .10f);
+        for (float t = 0; t < T; t += r.r(.003f, .008f)) {
+          const float f = r.r(1100, 2100), a = r.r(.2f, .7f);
+          puff(w, bone + t, f * 1.8f, 1.1f, 330, a, .0001f), ping(w, bone + t, f, 190, .28f * a), ping(w, bone + t, f * .41f, 120, .4f * a);
+        }
+        snap(w, bone + T, .6f, r.r(.75f, 1.15f), 5, .02f);
+        squash(w, 1.35f);
+        squelch(w, .03f, .50f, 1.0f, 1900, 420);
+        wet(w, .05f, .50f, 22, .30f, 240, 1500);
+        for (int k = 0; k < 7; k++) puff(w, .22f + .34f * r.f(), r.r(1500, 4200), .9f, r.r(160, 420), .30f * r.f(), .0006f);  // drops, on tile
+        squash(w, .9f);
+        lopass(w, 5600, .6f);
         put(std::move(w), .85f);
       }
       break;
     case SX_SAWSTONE:
       for (int v = 0; v < 4; v++) {
         Wave w = len(.55f);
-        Svf a, b, c;
-        float p = 0, g = 1, tg = 1;
+        Svf a, b, c, d;
+        float p = 1, g = 1, tg = 1, hit = 1, hz = 0;
+        const float wear = expf(-600 / SR);
         for (size_t i = 0; i < w.size(); i++) {
           const float t = i / SR, u = t / .54f;
           if (i % 32 == 0) {
-            if (r.chance(.10f)) tg = r.r(.5f, 1.4f);
+            if (r.chance(.10f)) tg = r.chance(.2f) ? .22f : r.r(.55f, 1.4f);
             g += (tg - g) * .25f;
-            a.set(2700 + 500 * g, 2.2f), b.set(5400 + 600 * g, 1.2f), c.set(3180 + 120 * v + 260 * g, 26);
+            a.set(2700 + 500 * g, 1.8f), b.set(5400 + 600 * g, 1.2f), c.set(3180 + 120 * v + 260 * g, 22), d.set(820, .7f);
           }
-          p += 176 * (.9f + .1f * g) / SR;
-          p -= floorf(p);
-          const float x = nz() * (p < .5f ? 1.f : .35f);
-          w[i] = (a.bp(x) * 1.1f + b.bp(x) * 1.0f + c.bp(x) * 2.0f) * g * smooth(0, .02f, u) * smooth(1, .7f, u);
+          p += hz / SR;
+          if (p >= 1) p = 0, hz = r.r(150, 330), hit = r.r(.30f, 1.3f);  // no two teeth are equally long or equally sharp, and some of them skip
+          const float x = nz() * (.30f + (hit *= wear));
+          w[i] = (a.bp(x) * 1.2f + b.bp(x) * 1.0f + c.bp(x) * 1.5f + d.bp(x) * .8f) * g * smooth(0, .012f, u) * smooth(1, .7f, u);
         }
-        for (int k = 0; k < 24; k++) tink(w, .03f + .48f * r.f(), r.r(2200, 6400), .14f * r.f());
-        for (int k = 0; k < 16; k++) puff(w, .02f + .5f * r.f(), r.r(500, 1500), .8f, 140, .4f * r.f());
+        for (int k = 0; k < 30; k++) tink(w, .02f + .50f * r.f(), r.r(2200, 6400), .16f * r.f());
+        for (int k = 0; k < 18; k++) puff(w, .01f + .5f * r.f(), r.r(400, 1500), .8f, 140, .6f * r.f());
         squash(w, 1.5f);
         put(std::move(w), .8f);
       }
       break;
-    case SX_SAWSTART:
+    case SX_SAWSTART:  // one pull at the cord: it coughs, coughs again, catches, stumbles, and then it is there
       for (int v = 0; v < 2; v++) {
         Wave w = len(2.0f);
-        auto pull = [&](float at, float g) {
-          for (int i = 0; i < 13; i++) {
-            const float t = at + .22f * powf(i / 13.f, .8f);
-            clack(w, t, 1.1f + .02f * i, .16f * g, .6f);
-            thump(w, t, 130, 70 + 4 * i, 60, 55, .5f * g);
-          }
-          rub(w, at, .24f, 900, 2300, .4f * g);
-          rub(w, at + .25f, .2f, 2200, 900, .22f * g);
-        };
-        pull(.02f, 1);
-        thump(w, .30f, 90, 60, 20, 30, .8f);
-        pull(.52f, 1.1f);
-        Svf a, b;
-        float p = 0, k = 1;
-        for (size_t i = (size_t)(.72f * SR); i < w.size(); i++) {
-          const float t = i / SR - .72f, rev = smooth(.05f, .55f, t) * smooth(1.28f, .75f, t), hz = 34 + 118 * rev;
-          p += hz / SR;
-          if (p >= 1) p -= 1, k = t < .3f && r.chance(.4f) ? .1f : r.r(.75f, 1.2f);
-          if (i % 32 == 0) a.set(210 + 380 * rev, 1.5f), b.set(900 + 1500 * rev, 1.1f);
-          const float q = ((p < .1f ? osc(p * 5) : 0) * 3 + nz() * expf(-p * 5) * .6f) * k;
-          w[i] += tanhf((a.bp(q) * 1.5f + b.bp(q) * 1.1f + nz() * .05f * rev) * .62f) * (.55f + .45f * rev) * smooth(1.28f, 1.05f, t);
+        // the cord comes out over its guide and the pawls take the wheel along, then the spring winds it back in and the handle knocks against the housing
+        rub(w, 0, .17f, 1300, 3400, .55f, .8f);
+        rub(w, .21f, .25f + .04f * v, 2700, 1300, .20f, .9f);
+        for (float t = .001f, gap = .021f; t < .17f; t += gap * r.r(.7f, 1.3f), gap *= .92f) clack(w, t, r.r(.9f, 1.25f), r.r(.16f, .34f), .7f), puff(w, t, 420, .9f, 90, .35f);
+        for (float t = .22f, gap = .015f; t < .46f + .04f * v; t += gap * r.r(.6f, 1.4f), gap *= 1.09f) puff(w, t, r.r(3200, 4800), 1.4f, 520, r.r(.04f, .15f), .00005f);
+        clack(w, .47f + .04f * v, .62f, .34f, .5f), puff(w, .47f + .04f * v, 310, .8f, 70, .6f);
+        TwoStroke e;
+        const float cough[] = {.100f + .025f * v, .232f - .02f * v}, on = .37f + .04f * v;  // on: from here it runs by itself
+        float hz = 9, x[32];
+        for (size_t i = 0; i + 32 <= w.size(); i += 32) {
+          const float t = i / SR, u = t - on, was_ = e.full;
+          // the throttle is latched half open: it bogs once in its own fuel before it clears its throat, and stumbles once more on the way up
+          const float rev = u < .17f ? .03f : u < .25f ? .40f - .08f * v : u < .35f + .03f * v ? 0 : u < .48f + .04f * v ? 1 : u < .55f + .04f * v ? .30f : u < .72f ? 1 : u < .77f ? .55f : u < .84f ? .75f : .115f;
+          e.crank = t < .16f ? 9 + 17 * smooth(0, .1f, t) : u < .17f ? std::max(8.f, hz) : 0;
+          e.spark = u < 0 ? 0 : u < .33f ? .74f : u < .5f ? .86f : 1;
+          for (float c : cough)
+            if (t >= c && t < c + 32 / SR) {
+              e.spark = 1, e.left = 1;
+              puff(w, c, 210, .7f, 38, .9f, .0008f), puff(w, c, 900, .5f, 75, .7f, .0004f);  // and a good part of it comes back through the carburettor
+            }
+          e.play(x, 32, rev, .45f * smooth(.30f, .38f, u) * smooth(.66f, .56f, u), 1, nz);
+          hz = t < .16f ? e.crank : (hz + (e.full != was_ && e.full > .5f ? 4.5f * e.full : 0)) * expf(-32 / SR * 3.6f);  // each bang that takes throws the flywheel on
+          const float k = u < .05f ? .95f : lerp(.40f, .80f, sat((e.hz - 45) / 120)) + .30f * smooth(.35f, .05f, u);
+          for (int j = 0; j < 32; j++) w[i + j] += x[j] * k;
         }
-        squash(w, 1.2f);
+        for (size_t i = (size_t)(1.40f * SR); i < w.size(); i++) w[i] *= smooth(1.98f, 1.40f, i / SR);  // hands over to the engine in the mixer, see noiseScene
+        squash(w, 1.3f);
         put(std::move(w), .85f);
       }
       break;
@@ -52341,13 +52868,18 @@ std::vector<Wave> Smith::below(int kind) {
       break;
     case SX_BATSTONE:
       for (int v = 0; v < 3; v++) {
-        Wave w = len(.62f);
-        thump(w, 0, 210, 96, 70, 38, .8f);
-        puff(w, 0, 2700, .5f, 170, 1.3f);
-        static const float f[] = {486, 1340, 2590, 4180};
-        for (int k = 0; k < 4; k++) ping(w, 0, f[k] * (1 + .02f * v), 20 + 16 * k, .55f / (1 + .4f * k));
-        for (int k = 0; k < 9; k++) tink(w, .06f + .42f * r.f(), r.r(2400, 5600), .16f * r.f());
-        squash(w, 1.4f);
+        Wave w = len(.62f), x = len(.62f);
+        static const float f[] = {168, 565, 860, 1130, 1490, 1870, 2420, 2980, 3650, 4600}, a[] = {.5f, .8f, .6f, .9f, .8f, .9f, .7f, .6f, .5f, .4f};  // a yard of ash, held at one end
+        Mode m[10];
+        for (int k = 0; k < 10; k++) m[k] = {f[k] * r.r(.95f, 1.05f), (43 + .04f * f[k]) * r.r(.85f, 1.2f), a[k] * r.r(.6f, 1.1f) * (k & 1 ? -1 : 1)};
+        chatter(x, 0, .00018f, 1, 3, .003f);
+        chatter(x, r.r(.019f, .034f), .0003f, .48f, 3, .009f);  // it springs back and slaps the wall again
+        body(w, x, m, 10, 1.35f, 0, .20f);
+        puff(w, 0, 3400, .4f, 420, 1.9f, .00005f), puff(w, .0003f, 8000, .5f, 600, .9f, .00005f);
+        puff(w, 0, 1400, .5f, 260, .8f, .0001f), puff(w, .001f, 240, .6f, 90, .5f, .0008f), puff(w, .002f, 95, .8f, 45, .3f, .002f);
+        squash(w, .75f);
+        roar(w, .006f, 4800, 1800, 9, 16, .10f, .8f);
+        grit(w, .012f, .54f, 44, .55f);  // the glaze goes, not all at once
         put(std::move(w), .85f);
       }
       break;
@@ -52357,16 +52889,32 @@ std::vector<Wave> Smith::below(int kind) {
     case SX_CASING3:
       for (int v = 0; v < 3; v++) {
         Wave w = len(.62f);
-        hop(w, .002f, (kind == SX_CASING1 ? 3350.f : kind == SX_CASING2 ? 3820.f : 4390.f) * (1 + .04f * v), 1, 5 + v, true);
-        if (v == 2)
-          for (int k = 0; k < 9; k++) ping(w, .40f + k * .021f, 3600 * r.r(.98f, 1.02f), 60, .05f * (1 - k / 10.f));
+        brass(w, .002f, (kind == SX_CASING1 ? 3500.f : kind == SX_CASING2 ? 3900.f : 4250.f) * (1 + .05f * v), 1, 5 + v);
+        squash(w, 1.8f);
         put(std::move(w), .5f);
       }
       break;
     case SX_SHELLCASE:
-      for (int v = 0; v < 4; v++) {
-        Wave w = len(.55f);
-        hop(w, .002f, 1080 + 110 * v, 1, 5, false);
+      for (int v = 0; v < 4; v++) {  // a short tube of plastic with a brass foot: the air in it says tock, the foot says tick, and neither of them lasts
+        Wave w = len(.55f), x = len(.55f), y = len(.55f);
+        Mode m[8], b[4];
+        const float p = r.r(.93f, 1.08f);
+        strew(m, 6, 760 * p, 5200, 600, 1100, .05f), strew(b, 4, 3900, 9800, 380, 520, 0);
+        m[6] = {1130 * p, 550, .63f}, m[7] = {3360 * p, 800, .6f};
+        float t = .002f, gap = r.r(.095f, .140f), g = 1;
+        for (int k = 0; k < 4; k++) {
+          const float o = t + r.r(.006f, .030f) * (k ? 1 : 1.5f);  // one end, then the other
+          tap(y, t, .00012f, g * .55f), tap(x, t, .0003f, g * .7f), tap(x, o, .0002f, g * r.r(.35f, .8f));
+          puff(w, t, 3000, .5f, 700, g * .68f, .00005f), puff(w, o, 2100, .5f, 600, g * .44f, .00005f);
+          t += gap, gap *= r.r(.52f, .74f), g *= r.r(.45f, .66f);
+        }
+        float ph = r.f();  // and off it rolls, over a floor that is not even
+        for (float s = t; s < .52f; s += -logf(1 - .999f * r.f()) / 210) {
+          const float u = (s - t) / (.52f - t), e = .5f + .5f * osc(ph + (s - t) * (11 - 5 * u));
+          tap(x, s, r.r(.0002f, .0006f), .20f * r.f() * (.15f + e * e) * (1 - u));
+        }
+        body(w, x, m, 8, .4f), body(w, y, b, 4, 1);
+        squash(w, 1.6f);
         put(std::move(w), .5f);
       }
       break;
@@ -52443,45 +52991,83 @@ std::vector<Wave> Smith::below(int kind) {
         put(std::move(w), .85f);
       }
       break;
-    case SX_METALHIT1:
-    case SX_METALHIT2:
-    case SX_METALHIT3: {
-      static const float F[3][6] = {{231, 547, 871, 1493, 2230, 3710}, {213, 403, 690, 1130, 1790, 2960}, {702, 1467, 2480, 3960, 5700, 8100}},
-                         D[3] = {9, 30, 9}, B[3] = {1200, 800, 2600};
-      const int g = kind - SX_METALHIT1;
+    case SX_METALHIT1:  // a riveted column
+    case SX_METALHIT2:  // a locker
       for (int v = 0; v < 3; v++) {
-        Wave w = len(g == 1 ? .5f : .9f);
-        puff(w, 0, 4200, .5f, 380, 1.5f, .00005f);
-        puff(w, 0, B[g], .6f, 120, 1.0f);
-        for (int k = 0; k < 6; k++) {  // each mode is a pair that beats
-          const float f = F[g][k] * r.r(.97f, 1.03f) * (1 + .05f * v), a = (g == 2 && !k ? .3f : .5f) / (1 + .22f * k) * r.r(.6f, 1.2f);
-          ping(w, 0, f, D[g] * (1 + .5f * k), a), ping(w, 0, f * 1.011f + 2, D[g] * (1.3f + .5f * k), a * .7f);
+        const bool sheet = kind == SX_METALHIT2;
+        Wave w = len(sheet ? .5f : .9f), x = len(sheet ? .5f : .9f);
+        Mode m[22];
+        chatter(x, 0, .0001f, 1, 5, .004f);
+        if (sheet) {
+          strew(m, 18, 270 + 26 * v, 7400, 52, 46, .30f);
+          float t = r.r(.012f, .018f), g = .54f;  // the door knocks in its frame, the lock in its hole
+          for (int k = 0; k < 10; k++) chatter(x, t, .0002f, g * r.r(.3f, 1), 2, .004f), t += r.r(.010f, .034f), g *= .86f;
+          body(w, x, m, 18, .20f);
+          puff(w, 0, 3600, .4f, 380, 1.9f, .00005f), puff(w, 0, 700, .5f, 130, 1.0f, .0002f), puff(w, .0005f, 180, .8f, 36, 3.4f, .001f);
+        } else {
+          strew(m, 22, 830 + 80 * v, 11500, 34, 52, .20f);
+          drag(x, .001f, .035f, 2600, 700, .0001f, .10f);  // the lead goes to pieces on it
+          body(w, x, m, 22, .22f);
+          puff(w, 0, 4600, .4f, 380, 2.2f, .00005f), puff(w, 0, 1500, .5f, 200, 1.2f), puff(w, .0005f, 420, .5f, 110, 1.4f, .0004f), puff(w, .0005f, 140, .8f, 38, 5.6f, .001f);
         }
-        if (g == 1)
-          for (int k = 0; k < 6; k++) puff(w, .018f + .02f * k, r.r(1200, 2600), 1, 200, .5f / (1 + k)), ping(w, .018f + .02f * k, r.r(400, 900), 80, .2f / (1 + k));
-        squash(w, 1.5f);
+        squash(w, sheet ? 1.1f : 1.3f);
+        roar(w, .002f, 7000, 2600, 14, 26, .16f, .8f);
+        bump(w, 2900, .7f, -.28f);  // where the ear is thinnest: it comes with every bullet, and must not hurt
+        grit(w, .06f, sheet ? .3f : .6f, sheet ? 8 : 16, .14f, 3000, 9000);
         put(std::move(w), .8f);
       }
-    } break;
+      break;
+    case SX_METALHIT3:  // a handrail, a turnstile: hollow steel
+      for (int v = 0; v < 3; v++) {
+        Wave w = len(.8f), x = len(.8f);
+        Mode m[20];
+        chatter(x, 0, .0001f, 1, 4, .003f);
+        strew(m, 20, 520 + 60 * v, 9000, 30, 58, .24f);
+        float t = r.r(.016f, .024f), g = .42f;  // it shakes in its sockets
+        for (int k = 0; k < 7; k++) chatter(x, t, .0002f, g * r.r(.3f, 1), 2, .004f), t += r.r(.012f, .040f), g *= .80f;
+        body(w, x, m, 20, .22f);
+        puff(w, 0, 4200, .4f, 400, 2.0f, .00005f), puff(w, 0, 1100, .5f, 170, 1.3f, .0001f), puff(w, .0005f, 300, .7f, 70, 2.2f, .0006f), puff(w, .0005f, 150, .8f, 40, 3.6f, .001f);
+        squash(w, 1.2f);
+        roar(w, .002f, 6500, 2400, 14, 24, .15f, .8f);
+        bump(w, 2900, .7f, -.28f);
+        grit(w, .06f, .45f, 11, .14f, 3000, 9000);
+        put(std::move(w), .8f);
+      }
+      break;
     case SX_RICO1:
     case SX_RICO2:
     case SX_RICO3:
-      for (int v = 0; v < 2; v++) {
+      for (int v = 0; v < 2; v++) {  // it hits, and what is left of it leaves: a torn lump that tumbles so fast that the tumbling is the note, and nothing about it is even
         const int g = kind - SX_RICO1;
-        Wave w = len(.85f);
-        puff(w, 0, 4600, .6f, 320, 1.0f, .00005f);
-        ping(w, 0, 1900 + 400 * g, 90, .4f);
-        const float d = .55f + .1f * v, f0 = 3300 - 600 * g + 300 * v, spin = 38 + 17 * g;
-        float p = 0, q = 0;
-        Svf s;
-        for (size_t i = 0; i < (size_t)(d * SR); i++) {
-          const float u = i / (d * SR), t = i / SR, f = f0 * (g == 2 ? .72f + .5f * u : 1.12f - .62f * smooth(.05f, .9f, u)), sp = osc(t * spin * (1 - .4f * u));
-          p += f * (1 + .03f * sp) / SR, q += f * 1.47f / SR;
-          p -= floorf(p), q -= floorf(q);
-          if (i % 32 == 0) s.set(f, 12);
-          w[i] += (osc(p + .06f * osc(q)) * .42f + osc(q) * .10f + s.bp(nz()) * 1.2f) * (.55f + .45f * sp) * smooth(0, .03f, u) * powf(1 - u, 1.5f) * 1.5f;
+        static const float F0[] = {3050, 2850, 2350}, F1[] = {980, 880, 720}, S0[] = {165, 140, 112}, S1[] = {84, 68, 58};
+        Wave w = len(.85f), y = len(.85f);
+        const float d = (g == 2 ? .48f : .62f) + .14f * v, up = r.r(.93f, 1.08f), pass = r.r(.09f, .20f), side = r.r(.3f, .7f);
+        float turn = r.f(), ph = 0, wob = 0, wobTo = 0, lump = 1, lumpTo = 1, f = F0[g], jit = 0;
+        Svf a, b;
+        const size_t n0 = (size_t)(.004f * SR), n = (size_t)(d * SR);
+        for (size_t i = 0; i < n; i++) {
+          const float u = (float)i / n, t = i / SR;
+          if (i % 32 == 0) {
+            if (r.chance(.035f)) wobTo = r.r(-.09f, .09f);
+            if (r.chance(.05f)) lumpTo = r.r(.35f, 1.3f);
+            wob += (wobTo - wob) * .06f, lump += (lumpTo - lump) * .08f;
+            f = up * lerp(F1[g], F0[g], .8f * expf(-3.8f * u) + .2f * (1 - u) * (1 - u)) * (1.12f - .24f * smooth(pass - .07f, pass + .07f, t)) * (1 + wob);
+            a.set(f, 11), b.set(f * 2.03f, 5);
+          }
+          const float h = nz();
+          jit += (h - jit) * .09f;  // the air tears off it: the note is as wide as a hand
+          turn += lerp(S1[g], S0[g], expf(-2.2f * u)) * (1 + .5f * wob) / SR, turn -= floorf(turn);
+          const float edge = turn < side ? turn / side : (1 - turn) / (1 - side), cut = .30f + .70f * edge * edge;
+          ph += f * (.95f + .10f * edge + 1.5f * jit) / SR, ph -= floorf(ph);
+          y[n0 + i] += (osc(ph) * .30f + osc(2 * ph + .3f) * .12f + a.bp(h) * 2.0f + b.bp(h) * .9f * lump) * cut * lump * smooth(0, .08f, u) * powf(1 - u, 1.3f) / (1 + 1.6f * u);
         }
-        squash(w, 1.3f), put(std::move(w), .6f);
+        puff(w, 0, 4300, .4f, 650, 2.0f, .00005f), puff(w, 0, 1700, .5f, 380, 1.3f, .0001f), puff(w, .001f, 260, .6f, 140, .6f, .0008f);
+        for (int k = 0; k < 4; k++) puff(w, .002f + .02f * r.f(), r.r(2200, 6000), .7f, r.r(600, 1200), r.r(.2f, .6f), .00005f);
+        squash(w, 1.3f);
+        roar(w, .003f, 6000, 1300, 12, 18, .14f, .8f);
+        lay(w, 0, y, 2);
+        grit(w, .08f, .5f, 14, .14f);
+        squash(w, 1.7f), put(std::move(w), .6f);
       }
       break;
     // ---- flesh
@@ -52573,82 +53159,100 @@ void Smith::voices(int kind) {
     case SX_GROAN5:
     case SX_GROAN6: {
       const int g = kind - SX_GROAN1;
-      static const Throat G[6] = {{1.7f, 82, 104, 68, 4, 0, 6, .92f, .55f, .55f, .30f, .35f, 2.2f},  {2.1f, 74, 88, 61, 3, 3, 4, .86f, .70f, .7f, .35f, .5f, 2.4f},
-                                  {1.4f, 128, 162, 104, 1, 5, 0, 1.02f, .60f, .4f, .42f, .3f, 2.4f}, {1.9f, 196, 228, 150, 6, 5, 3, 1.14f, .55f, .5f, .50f, .4f, 2.0f},
-                                  {1.6f, 66, 71, 55, 6, 4, 6, .82f, .85f, .8f, .55f, .8f, 2.8f},     {1.8f, 108, 94, 80, 0, 3, 6, .95f, .6f, .6f, .6f, .5f, 2.2f}};
-      static const char *const SAY[6] = {"n'O:t m'ai: st'a:p", "h'o:ld DE d'O:", "m'u:v 'I:n", "Uh skj'u:z m'i:", "wai: IzE d'ila:i", "n'eks: st'a:p"};
+      static const Soul S[6] = {{27, .62f, .5f, .5f, .8f, .3f, .2f, .7f, .16f},     // a heavy man
+                                {22, .80f, .3f, .5f, 1.0f, .5f, .25f, 1.0f, .10f},  // an old one, thin, whose voice shakes
+                                {23, .70f, .4f, .5f, .5f, .3f, .1f, .8f, .16f},     // a young one who strains
+                                {19, .70f, .5f, .5f, 1.2f, .2f, .2f, 1.1f, .14f},   // a woman
+                                {26, .50f, .8f, .5f, .9f, .4f, 1.0f, 1.0f, .14f},   // the throat is torn: he rattles more than he groans
+                                {23, .60f, .6f, .5f, 1.5f, .6f, .6f, .9f, .12f}};   // drowned: more breath than voice
+      // The third of each still mumbles the last thing they said up there: not my stop, hold the door, move in, excuse me, why is it delayed, next stop
+      static const Moan M[6][3] = {
+          {{1.8f, {70, 92, 98, 80, 55}, {.6f, 1.1f, 1.2f, .9f, 0}, {6, 1, 0, 1}}, {1.7f, {84, 104, 78, 72, 56}, {.8f, 1.2f, .8f, .9f, 0}, {1, 0, 2, 3}, .38f}, {1.9f, {78, 96, 70, 92, 54}, {.6f, 1.2f, .5f, 1.1f, 0}, {0, 5, 0, 6}}},
+          {{2.0f, {118, 132, 126, 104, 84}, {.3f, .7f, .75f, .6f, 0}, {1, 4, 1, 3}}, {1.7f, {140, 124, 130, 96, 80}, {.6f, .7f, .8f, .5f, 0}, {4, 1, 4, 1}, .42f}, {2.1f, {122, 116, 138, 108, 86}, {.6f, .35f, .8f, .6f, 0}, {2, 1, 2, 3}}},
+          {{1.5f, {118, 150, 166, 140, 92}, {.5f, 1.3f, 1.4f, 1.1f, 0}, {4, 0, 7, 1}}, {1.4f, {150, 172, 128, 120, 90}, {.9f, 1.4f, .9f, 1.1f, 0}, {0, 4, 7, 2}, .30f}, {1.6f, {126, 160, 112, 150, 96}, {.8f, 1.3f, .4f, 1.3f, 0}, {2, 1, 5, 4}}},
+          {{1.9f, {196, 236, 228, 184, 140}, {.4f, .9f, 1.0f, .8f, 0}, {4, 3, 1, 2}}, {1.8f, {236, 214, 226, 170, 138}, {.7f, .9f, 1.0f, .7f, 0}, {1, 0, 4, 1}, .40f}, {2.0f, {206, 232, 190, 224, 142}, {.6f, .9f, .4f, 1.0f, 0}, {4, 3, 5, 4}}},
+          {{1.8f, {58, 50, 55, 46, 34}, {.5f, 1.0f, .9f, .8f, 0}, {1, 2, 1, 3}}, {1.6f, {48, 56, 60, 48, 36}, {.8f, 1.1f, 1.0f, .8f, 0}, {4, 1, 2, 1}, .40f}, {1.9f, {60, 54, 40, 58, 36}, {.7f, 1.0f, .4f, 1.1f, 0}, {3, 0, 5, 4}}},
+          {{1.8f, {100, 95, 92, 84, 64}, {.5f, .8f, .9f, .6f, 0}, {0, 1, 2, 3}}, {1.6f, {88, 112, 98, 90, 66}, {.5f, .9f, .8f, .6f, 0}, {5, 4, 1, 3}, .45f}, {1.9f, {104, 90, 110, 88, 70}, {.7f, .4f, 1.0f, .6f, 0}, {4, 5, 0, 6}}}};
+      // the fifth is too far gone for words
+      static const char *const SAY[6] = {"n'O:t m'ai: st'a:p", "h'o:ld DE d'O:", "t'eIk DE b'Us", "Uh skj'u:z m'i:", nullptr, "n'eks: st'a:p"};
+      static const float SAY_HZ[6] = {104, 88, 162, 228, 71, 94}, SAY_SIZE[6] = {.92f, .86f, 1.02f, 1.14f, .82f, .95f};
       for (int v = 0; v < 3; v++) {
-        Throat q = G[g];
-        q.dur *= r.r(.85f, 1.2f);
-        const float k = r.r(.90f, 1.10f);
-        q.f0 *= k, q.f1 *= k * r.r(.92f, 1.1f), q.f2 *= k;
-        Wave w = len(q.dur + .55f);
-        if (v < 2) {
-          throat(w, .02f, q, 1);
-          if (v) q.dur = .35f, q.f0 *= .9f, q.rasp = .9f, throat(w, w.size() / SR - .50f, q, .45f);  // and a catch in it
-        } else
-          mumble(w, .02f, SAY[g], q.f1 * 1.02f, q.size, .62f, .9f), throat(w, .05f, {q.dur, q.f0 * .5f, q.f1 * .5f, q.f2 * .5f, q.a, q.b, q.c, q.size, .9f, .3f, .5f, .5f, 2}, .4f);
-        bump(w, 240, .8f, .35f);
-        put(std::move(w), .82f);
+        Moan m = M[g][v];
+        m.dur *= r.r(.92f, 1.10f);
+        const float press = g == 4 ? 3.3f : g == 0 || g == 5 ? 2.6f : g == 3 ? 2.7f : 1.7f;
+        if (v < 2 || !SAY[g]) {
+          Wave w = len(m.sip * .9f + m.dur + .22f);
+          moan(w, .01f, S[g], m, r.r(.95f, 1.05f));
+          utter(std::move(w), press, .82f, .5f);
+          continue;
+        }
+        Wave x = len(4), y;  // and what is left of the words
+        sing(x, .02f, SAY[g], SAY_HZ[g] * r.r(.93f, 1.07f), SAY_SIZE[g], 1, .58f, .8f);
+        size_t end = x.size();
+        while (end > 1 && fabsf(x[end - 1]) < 1e-3f) end--;
+        m.dur = end / SR + .30f, m.push[0] = 1.0f, m.push[1] = 1.3f, m.push[2] = 1.2f, m.push[3] = 1.0f;
+        for (int &k : m.say) k = 1;
+        y = len(m.dur + .2f);
+        moan(y, 0, S[g], m, r.r(.95f, 1.05f));
+        Wave w = len(m.dur + .22f);
+        mutter(w, .005f, x, y, .12f);
+        utter(std::move(w), press, .82f, .5f);
       }
     } break;
     case SX_SNARL1:
     case SX_SNARL2:
     case SX_SNARL3:
-    case SX_SNARL4: {
+    case SX_SNARL4: {  // it starts at once, and the last quarter is only what is left of the breath
       const int g = kind - SX_SNARL1;
-      static const Throat G[4] = {{.75f, 150, 235, 120, 1, 5, 0, .98f, .85f, .5f, .55f, .3f, 4, 41}, {.62f, 118, 176, 92, 0, 0, 3, .90f, .9f, .7f, .5f, .4f, 4.5f},
-                                  {.90f, 205, 330, 170, 5, 1, 5, 1.12f, .8f, .4f, .6f, .25f, 4, 58},  {.55f, 96, 150, 88, 3, 0, 6, .84f, .95f, .8f, .45f, .5f, 5}};
-      for (int v = 0; v < 3; v++) {
-        Throat q = G[g];
-        const float k = r.r(.88f, 1.12f);
-        q.dur *= r.r(.9f, 1.15f), q.f0 *= k, q.f1 *= k * r.r(.9f, 1.15f), q.f2 *= k;
-        Wave w = len(q.dur + .2f);
-        throat(w, .01f, q, 1);
-        Throat low = q;
-        low.f0 *= .5f, low.f1 *= .5f, low.f2 *= .5f, low.size *= .9f;
-        throat(w, .02f, low, .5f);
-        rub(w, .02f, q.dur * .8f, 2300, 3900, .10f, .9f);  // teeth
-        squash(w, 1.5f);
-        put(std::move(w), .88f);
+      if (g == 1) {  // the choked one, drawn as before: in a blind test it beat its successor
+        for (int v = 0; v < 3; v++) {
+          Throat q{.62f, 118, 176, 92, 0, 0, 3, .90f, .9f, .7f, .5f, .4f, 4.5f};
+          const float k = r.r(.88f, 1.12f);
+          q.dur *= r.r(.9f, 1.15f), q.f0 *= k, q.f1 *= k * r.r(.9f, 1.15f), q.f2 *= k;
+          Wave w = len(q.dur + .2f);
+          throat(w, .01f, q, 1);
+          Throat low = q;
+          low.f0 *= .5f, low.f1 *= .5f, low.f2 *= .5f, low.size *= .9f;
+          throat(w, .02f, low, .5f);
+          rub(w, .02f, q.dur * .8f, 2300, 3900, .10f, .9f);  // teeth
+          squash(w, 1.5f);
+          put(std::move(w), .88f);
+        }
+        break;
+      }
+      static const Soul S[4] = {{23, .62f, .85f, .42f, 1.2f, 1.2f, .2f, 1.1f, .26f}, {26, .58f, .8f, .45f, 1.3f, 1.5f, .3f, 1.2f, .25f}, {20, .70f, .7f, .36f, 1.0f, 1.0f, .1f, 1.1f, .28f}, {25, .66f, .9f, .30f, 1.6f, 2.0f, .3f, 1.2f, .32f}};
+      static const Moan M[4] = {{.75f, {150, 215, 240, 170, 100}, {1.8f, 2.2f, 2.0f, .7f, 0}, {5, 4, 0, 1}},
+                                {.62f, {140, 200, 184, 130, 86}, {2.0f, 2.4f, 1.8f, .8f, 0}, {4, 7, 0, 5}},
+                                {.90f, {230, 320, 300, 220, 130}, {1.6f, 2.0f, 2.2f, .9f, 0}, {5, 4, 7, 4}},
+                                {.55f, {170, 235, 210, 140, 90}, {2.2f, 2.4f, 1.8f, .5f, 0}, {5, 4, 7, 5}}};
+      for (int k = 0; k < 3; k++) {
+        Moan m = M[g];
+        m.dur *= r.r(.92f, 1.12f);
+        Wave w = len(m.dur + .2f);
+        moan(w, .004f, S[g], m, r.r(.9f, 1.1f));
+        utter(std::move(w), 2.2f, .88f, 1);
       }
     } break;
-    case SX_SCREECH: {  // six throats, and none of them goes up and down like a siren: a rip, two barks and a howl, one that breaks, a rattle that finds its voice, a long fall, a yelp
-      struct Cry {
-        float at;
-        Throat q;
-        float amp;
-      };
-      static const Cry C[6][3] = {{{.00f, {.62f, 610, 940, 700, 2, 1, 5, 1.12f, .85f, .3f, .55f, .1f, 4.5f, 66}, 1}, {.02f, {.58f, 305, 455, 330, 5, 1, 0, 1.0f, .9f, .6f, .5f, .1f, 4, 39}, .7f}, {0, {0}, 0}},
-                                  {{.00f, {.24f, 520, 760, 560, 5, 0, 1, 1.06f, .8f, .4f, .5f, .1f, 4.5f, 52}, .9f}, {.31f, {.92f, 480, 690, 830, 0, 5, 2, 1.10f, .7f, .3f, .45f, .15f, 4, 74}, 1}, {.33f, {.80f, 240, 350, 410, 0, 5, 1, .98f, .9f, .6f, .4f, 0, 4, 47}, .5f}},
-                                  {{.00f, {.55f, 440, 820, 1060, 1, 5, 2, 1.16f, .75f, .3f, .4f, .1f, 4, 81}, 1}, {.53f, {.42f, 330, 270, 180, 0, 3, 6, 1.0f, 1, .8f, .7f, .4f, 4.5f, 33}, .9f}, {0, {0}, 0}},
-                                  {{.00f, {.60f, 92, 120, 210, 6, 3, 0, .95f, 1, .9f, .6f, .6f, 4.5f, 29}, .8f}, {.50f, {.75f, 560, 720, 480, 0, 1, 5, 1.12f, .85f, .4f, .5f, .1f, 4, 61}, 1}, {0, {0}, 0}},
-                                  {{.00f, {1.40f, 1010, 690, 300, 2, 5, 3, 1.15f, .8f, .35f, .45f, .15f, 4, 57}, 1}, {.03f, {1.35f, 498, 352, 148, 2, 0, 4, 1.02f, .9f, .6f, .4f, 0, 4, 43}, .55f}, {0, {0}, 0}},
-                                  {{.00f, {.38f, 700, 620, 940, 1, 2, 2, 1.20f, .7f, .2f, .6f, .1f, 4, 90}, .9f}, {.05f, {.62f, 350, 300, 190, 1, 0, 6, 1.0f, .95f, .7f, .6f, .3f, 4.5f, 36}, .8f}, {0, {0}, 0}}};
-      for (auto &c : C) {
-        float T = 0;
-        for (auto &q : c) T = std::max(T, q.at + q.q.dur);
-        Wave w = len(T + .22f);
-        for (auto &q : c)
-          if (q.amp > 0) throat(w, .008f + q.at, q.q, q.amp);
-        rub(w, .02f, T * .8f, r.r(2500, 3300), r.r(3900, 5000), .20f, .9f);
-        squash(w, 1.6f);
-        put(std::move(w), .9f);
+    case SX_SCREECH: {  // six of them, and none goes up and down like a siren: a rip, two barks, one that breaks, a rattle that finds its voice, a long fall, a yelp
+      static const Soul S = {22, .55f, .68f, .15f, 1.1f, .8f, .1f, 1.3f, .9f};
+      static const Moan M[6] = {{.62f, {495, 735, 790, 640, 340}, {2.0f, 2.2f, 2.2f, 1.8f, 0}, {5, 4, 7, 0}}, {1.2f, {390, 575, 490, 620, 250}, {2.2f, 2.2f, .4f, 2.2f, 0}, {4, 0, 7, 4}},
+                                {1.0f, {345, 550, 735, 300, 170}, {2, 2, 2.3f, 1.6f, 0}, {4, 7, 0, 1}}, {1.2f, {105, 135, 495, 460, 260}, {1.4f, 1.6f, 2.4f, 2.0f, 0}, {2, 0, 7, 0}},
+                                {1.4f, {760, 640, 495, 380, 190}, {2.2f, 2.2f, 2.0f, 1.4f, 0}, {5, 7, 0, 2}}, {.66f, {575, 700, 490, 300, 170}, {2.2f, 2.3f, 1.7f, .7f, 0}, {4, 7, 1, 1}}};
+      for (const Moan &m : M) {
+        Wave w = len(m.dur + .22f);
+        moan(w, .005f, S, m);
+        if (&m == &M[3]) gullet(w, .005f, {24, .50f, .8f, .5f, 1.2f, 1.0f, .8f, 1.1f, .4f}, {.55f, {96, 118, 140, 170, 230}, {1.4f, 1.7f, 1.9f, 1.5f, 0}, {2, 0, 7, 7}}, 2.2f);  // low down it is weaker by nature: the rattle gets a throat of its own
+        utter(std::move(w), 3.6f, .9f, 1.8f);
       }
     } break;
-    case SX_YELL: {  // it has seen him, and wants the others to know
-      static const Throat G[4][2] = {{{1.75f, 140, 262, 118, 6, 0, 3, .94f, .8f, .45f, .4f, .2f, 4.5f, 38}, {1.7f, 71, 131, 59, 3, 0, 4, .82f, .9f, .6f, .4f, .4f, 4}},
-                                     {{1.20f, 236, 210, 92, 0, 0, 6, .90f, .85f, .6f, .45f, .3f, 5, 31}, {1.15f, 118, 104, 46, 0, 3, 6, .80f, 1, .7f, .5f, .4f, 4.5f}},
-                                     {{2.10f, 104, 148, 298, 4, 3, 5, .98f, .75f, .4f, .4f, .2f, 4.5f, 44}, {2.0f, 52, 75, 150, 4, 3, 0, .86f, .9f, .6f, .5f, .3f, 4}},
-                                     {{.70f, 180, 244, 160, 3, 0, 1, .92f, .9f, .5f, .5f, .2f, 5, 35}, {1.10f, 128, 232, 100, 6, 5, 3, .88f, .9f, .6f, .45f, .4f, 4.5f, 27}}};
-      for (int v = 0; v < 4; v++) {
-        Wave w = len(v == 3 ? 2.2f : G[v][0].dur + .35f);
-        throat(w, .01f, G[v][0], 1);
-        throat(w, v == 3 ? .84f : .03f, G[v][1], v == 3 ? 1 : .7f);  // the last one takes a breath and does it again
-        rub(w, .2f, G[v][0].dur * .55f, 1900, 3100, .14f, .9f);
-        squash(w, 1.6f);
-        room(w, .10f);
-        put(std::move(w), .95f);
+    case SX_YELL: {  // it has seen him, and wants the others to know. The last one takes a breath and does it again
+      static const Soul S = {24, .60f, .8f, .42f, .8f, .6f, .15f, 1.0f, .26f};
+      static const Moan M[4] = {{1.75f, {130, 210, 262, 220, 96}, {1.7f, 2.0f, 2.2f, 1.8f, 0}, {1, 0, 7, 2}}, {1.2f, {226, 236, 205, 150, 84}, {2.2f, 2.2f, 2.0f, 1.4f, 0}, {0, 7, 0, 1}},
+                                {2.1f, {116, 142, 178, 255, 190}, {2.0f, 1.8f, 2.0f, 2.3f, 0}, {2, 4, 0, 7}}, {2.0f, {160, 220, 120, 225, 96}, {2.0f, 2.0f, .1f, 2.2f, 0}, {2, 0, 7, 1}}};
+      for (const Moan &m : M) {
+        Wave w = len(m.dur + .35f);
+        moan(w, .005f, S, m);
+        utter(std::move(w), 2.2f, .95f, 1, .10f);
       }
     } break;
     case SX_BITE:
@@ -52711,27 +53315,41 @@ void Smith::voices(int kind) {
         put(std::move(w), .85f);
       }
       break;
-    case SX_BOSS:
+    case SX_BOSS:  // it fills its chest, then everything that is in there comes out
       for (int v = 0; v < 2; v++) {
         Wave w = len(3.5f);
-        const float k = v ? .9f : 1;
-        throat(w, .02f, {2.8f, 62 * k, 96 * k, 44 * k, 3, 0, 4, .62f, .75f, .5f, .4f, .3f, 5}, 1);
-        throat(w, .05f, {2.7f, 124 * k, 201 * k, 82 * k, 0, 5, 3, .74f, .85f, .6f, .5f, .3f, 5}, .7f);
-        throat(w, .00f, {2.9f, 31 * k, 48 * k, 24 * k, 3, 3, 4, .58f, .6f, .3f, .2f, 0, 4}, .9f);
-        rub(w, .2f, 2.2f, 900, 2300, .25f, 1);
-        thump(w, .05f, 70, 34, 3, 1.6f, .9f);
-        squash(w, 1.9f, .25f);
-        room(w, .16f);
+        const float k = v ? .88f : 1;
+        Svf a, b;
+        for (size_t i = 0; i < (size_t)(.30f * SR); i++) {  // the breath before it, through a wet pipe
+          const float u = i / (.30f * SR);
+          if (i % 32 == 0) a.set(260 + 380 * u, 2.5f), b.set(980 + 900 * u, 2.5f);
+          const float x = nz() * (.65f + .35f * osc(i / SR * 31 + .4f * osc(i / SR * 7)));
+          w[i] += (a.bp(x) * 1.0f + b.bp(x) * .6f) * u * smooth(1, .86f, u) * .6f;
+        }
+        maw(w, .20f, 2.55f, 88 * k, 187 * k, 66 * k, .72f, 1);
+        maw(w, .235f, 2.35f, 131 * k, 274 * k, 93 * k, .84f, .55f);
+        wet(w, .5f, 2.1f, 44, .30f, 130, 620);
+        puff(w, .22f, 62, .8f, 2.0f, .7f, .10f);  // the floor under it
+        squash(w, 1.7f, .22f);
+        Wave e = len(3.5f);  // what is left in the lungs, and the slime in front of it
+        rub(e, 1.9f, 1.4f, 700 * k, 300 * k, .55f, 1), wet(e, 2.2f, 1.0f, 24, .30f, 110, 420);
+        for (size_t i = (size_t)(1.9f * SR); i < e.size(); i++) e[i] *= smooth(1.9f, 2.5f, i / SR) * smooth(3.4f, 2.6f, i / SR);
+        lay(w, 0, e, .60f);
+        room(w, .13f);
         put(std::move(w), 1);
       }
       break;
-    case SX_GASP:
-      for (int v = 0; v < 3; v++) {  // he himself is hit
-        Wave w = len(.42f);
-        throat(w, 0, {.26f, 190, 172 - 10.f * v, 120, v == 1 ? 3 : 1, 0, 6, 1, .25f, .1f, .35f, 0, 2}, 1);
-        put(std::move(w), .7f);
+    case SX_GASP: {  // he himself is hit: at once a grunt he would rather have kept, high, because it hurts; then the air goes back in between his teeth. No vowel that could be a word
+      static const Soul grunt = {21, 1, 0, .4f, 5, 1.5f, 0, .4f, .35f}, gulp = {21, .97f, 0, .3f, 4, 6.5f, 0, .4f, .3f, true};  // he is alive: no growl, no slime
+      static const Moan O[3] = {{.24f, {250, 330, 305, 240, 170}, {1.6f, 2.1f, 1.8f, .8f, 0}, {4, 0, 1, 1}}, {.25f, {280, 360, 330, 250, 180}, {1.7f, 2.1f, 1.8f, .7f, 0}, {4, 0, 0, 1}}, {.26f, {238, 312, 296, 220, 160}, {1.6f, 2.0f, 1.8f, .8f, 0}, {4, 0, 0, 1}}},
+                        I[3] = {{.22f, {260, 330, 400, 430, 420}, {.15f, .45f, .4f, .15f, 0}, {3, 1, 0, 0}}, {.24f, {300, 340, 390, 380, 340}, {.15f, .40f, .45f, .2f, 0}, {5, 1, 0, 0}}, {.19f, {230, 300, 350, 370, 330}, {.15f, .45f, .4f, .15f, 0}, {1, 1, 4, 0}}};
+      for (int k = 0; k < 3; k++) {
+        Wave w = len(O[k].dur + I[k].dur + .06f);
+        gullet(w, .001f, grunt, O[k], 1);
+        gullet(w, O[k].dur - .035f, gulp, I[k], 1.9f);
+        utter(std::move(w), 1.35f, .7f);
       }
-      break;
+    } break;
     case SX_MARCY:
       for (auto &q : MARCY_LINES) {  // a tired woman, a bad microphone, thirty metres of concrete
         Wave w = len(9);
@@ -52802,29 +53420,99 @@ void Smith::things(int kind) {
         put(std::move(w), .85f);
       }
       break;
-    case SX_BRAKES:  // iron shoes on the wheels: a hiss at first, then it sings, and just before it stands it groans and lets go. BRAKE_T seconds from the first touch to the stop
+    // BRAKE_T seconds from the first touch of the shoes to the stop: the rails roar and sink, the joints come slower and slower, iron sings on iron, but only where a
+    // wheel has a hard spot, and at the end there is a jolt
+    case SX_BRAKES:
       for (int v = 0; v < 2; v++) {
-        Wave w = len(BRAKE_T + .35f);
-        static const float f[2][4] = {{1730, 2610, 3440, 5190}, {1585, 2290, 3790, 4870}};
-        float p[4] = {}, wob[4] = {}, low = 0, chat = 0;
-        Svf s, g;
-        s.set(2900, 1.1f), g.set(640, 2.2f);
+        Wave w = len(BRAKE_T + .85f), m = w;
+        const float V = 14, full = V * BRAKE_T * .5f;  // metres a second, metres
+        auto speed = [&](float t) { return std::max(0.f, 1 - t / BRAKE_T); };
+        // the roll: three bands that sink and thin out with the speed, and the notes of the rail itself, which do not
+        Svf a, b, c, d, R[4];
+        for (int k = 0; k < 4; k++) R[k].set((k == 0 ? 385 : k == 1 ? 560 : k == 2 ? 870 : 1190) * (1 + .03f * v), 9);
+        float g = 1, h = 1, br = 0;
         for (size_t i = 0; i < w.size(); i++) {
-          const float t = i / SR, u = std::min(1.f, t / BRAKE_T), out_ = smooth(BRAKE_T + .05f, BRAKE_T - .12f, t), sing_ = smooth(.10f, .62f, u) * (1 - .45f * smooth(.86f, 1, u)), v_ = 1 - .82f * u;
-          if (i % 64 == 0)
-            for (float &q : wob) q = clampf(q * .995f + .05f * nz(), -1, 1);
-          float x = 0;
-          for (int k = 0; k < 4; k++) {  // which of them sings changes all the time
-            p[k] += f[v][k] * (1 + .02f * wob[k] - .07f * u * u) / SR;
-            p[k] -= floorf(p[k]);
-            x += osc(p[k] + .15f * osc(p[(k + 1) & 3])) * std::max(0.f, .45f + .75f * wob[(k + 2) & 3]) / (1 + k * .35f);
+          const float t = i / SR, s = speed(t);
+          if (i % 64 == 0) {
+            a.set(52 + 26 * s, 1.1f), b.set(110 + 95 * s, .9f), c.set(260 + 420 * s, .7f), d.set(1500 + 1500 * s, .5f);
+            g += (r.r(.5f, 1.5f) - g) * .08f, h += (r.r(.4f, 1.6f) - h) * .25f;
           }
-          chat += (4 + 34 * v_) / SR, low += (190 - 60 * u) / SR;  // the shoes stick and slip, slower and slower
-          chat -= floorf(chat), low -= floorf(low);
-          const float slip_ = .72f + .28f * osc(chat), groan = tanhf(3 * osc(low) + 1.5f * nz()) * smooth(.80f, .95f, u) * (chat < .55f ? 1.f : .3f), n_ = nz();
-          w[i] = (tanhf(x * 1.3f) * .55f * sing_ * slip_ + s.bp(n_) * (.34f * smooth(0, .08f, u) * v_ + .10f) + g.bp(groan) * .8f) * out_;
+          br = br * .5f + nz() * .5f;
+          const float k = smooth(-.2f, .5f, t) * powf(s, .8f), turn = .6f + .4f * osc(V * (t - t * t * .5f / BRAKE_T) / 2.7f);
+          w[i] = (a.bp(br) * .52f * g + b.bp(br) * .8f * g + c.bp(br) * .34f * h) * k;  // little of it: the game lays its own rumble under every train
+          const float rail = nz() * (.6f + .4f * h) * k;
+          w[i] += (R[0].bp(rail) + R[1].bp(rail) * .9f + R[2].bp(rail) * .7f + R[3].bp(rail) * .5f) * 1.2f;
+          w[i] += d.bp(nz()) * .22f * h * turn * smooth(0, .5f, t) * powf(s, .45f);  // the shoes, dry
         }
-        roar(w, 0, 500, 160, 1, .55f, .5f, .4f);
+        // wheels go over a joint near him: two axles, two more under the next car, and so on
+        static const float X[] = {1.2f, 3.3f, 8.6f, 10.7f, 23.6f, 25.7f, 31.0f, 33.1f, 37.05f};
+        for (float x : X) {
+          const float t = BRAKE_T * (1 - sqrtf(std::max(0.f, 1 - (x + .4f * v) / full))), s = speed(t), q = (.22f + .60f * s) * r.r(.8f, 1.2f);
+          thump(w, t, 150, 82, 80, 58, .9f * q), puff(w, t, 390, .7f, 75, 1.7f * q, .001f), puff(w, t, 1500, .7f, 170, 1.1f * q * s);
+          ping(w, t, r.r(395, 425), 38, .34f * q), ping(w, t, r.r(1080, 1170), 50, .26f * q), ping(w, t, r.r(2300, 2480), 80, .14f * q);
+          clack(w, t + r.r(.012f, .03f), .55f, .22f * q);
+        }
+        // the song. A wheel is a bell held by its shoe: each of its notes either dies at once or feeds itself from the friction until it can grow no more. Which one,
+        // changes with the turn of the wheel and with every speck of dirt; three wheels are near enough to be heard one by one
+        static const float F[] = {806, 1241, 1712, 2330, 3055, 3910}, A[] = {.72f, 1.0f, .78f, .46f, .26f, .13f};
+        for (int q = 0; q < 3; q++) {
+          float x[6] = {}, y[6] = {}, cs[6] = {}, sn[6] = {}, tell[6] = {}, slide[6] = {}, shake[6] = {}, amp = 0, dirt = 0, loud = 1;
+          const float size = r.r(.93f, 1.07f), away = q ? .55f : 1, spot = r.f(), slot_ = r.r(.2f, .8f);
+          for (size_t i = 0; i < w.size(); i++) {
+            const float t = i / SR;
+            if (i % 32 == 0) {
+              const float s = speed(t), roll = V * (t - t * t * .5f / BRAKE_T) / 2.7f + spot, hard = osc(roll) + .5f * osc(roll * 2 + slot_);  // the wheel's own turn: 5 a second, then 4 ..
+              float sum = 0;
+              dirt = .010f * smooth(0, .05f, s), loud = .75f + .45f * smooth(.55f, .93f, 1 - s);  // the slower, the better the shoe bites
+              for (int k = 0; k < 6; k++) sum += x[k] * x[k] + y[k] * y[k];
+              for (int k = 0; k < 6; k++) {
+                if (r.chance(.004f)) tell[k] = r.chance(.36f) ? r.r(.4f, 1.3f) : r.r(-1.6f, -.3f);  // a note is on or off for a tenth of a second or so
+                const float want = smooth(.05f, .30f, 1 - s) * smooth(.002f, .02f, s), own = x[k] * x[k] + y[k] * y[k];
+                const float grow = s > .01f ? 130 * (tell[k] + hard - .55f + .5f * want) * want - 40 * (1 - want) - 95 * own - 30 * (sum - own) : -45;
+                slide[k] = slide[k] * .997f + .05f * nz(), shake[k] = shake[k] * .8f + .3f * nz();  // no note is held: it drifts, shivers, and sags the harder it sings and the slower the wheel
+                const float f = F[k] * size * (1 + .010f * slide[k] + .009f * shake[k] - .014f * sqrtf(own) - .022f * (1 - s) * (1 - s)), an = TAU * f / SR, e = expf(clampf(grow, -160, 130) / SR);
+                cs[k] = cosf(an) * e, sn[k] = sinf(an) * e;
+              }
+            }
+            const float n1 = nz() * dirt, n2 = nz() * dirt;
+            float o = 0;
+            for (int k = 0; k < 6; k++) {
+              const float p = x[k] * cs[k] - y[k] * sn[k] + n1, u = x[k] * sn[k] + y[k] * cs[k] + n2;
+              x[k] = p, y[k] = u, o += p * A[k];
+            }
+            amp = amp * .987f + .013f * nz();
+            m[i] += o * std::max(.1f, 1 + 3 * amp) * away * loud;  // it scratches as much as it sings
+          }
+        }
+        lay(w, 0, m, .40f);
+        // the last metre: the shoes let go and grab again, in jerks one can count
+        {
+          float t = BRAKE_T - .74f;
+          Wave k = len(BRAKE_T + .85f);
+          while (t < BRAKE_T) {
+            const float s = speed(t) / .137f, a = r.r(.4f, 1.1f) * (.5f + .5f * s) * smooth(1, .7f, s);
+            shock(k, t, r.r(.0007f, .0016f), a), puff(k, t, r.r(500, 1100), .8f, 240, a * .8f);
+            t += r.r(.75f, 1.3f) / (16 + 95 * s);
+          }
+          Wave o = k;
+          Svf s[4];
+          static const float B[] = {92, 187, 318, 655};
+          for (int j = 0; j < 4; j++) s[j].set(B[j], 5);
+          for (size_t i = (size_t)((BRAKE_T - .8f) * SR); i < k.size(); i++) {
+            const float q = k[i];
+            o[i] = q * .25f + s[0].bp(q) * 3.0f + s[1].bp(q) * 3.2f + s[2].bp(q) * 2.4f + s[3].bp(q) * 1.4f;
+          }
+          lay(w, 0, o, .6f);
+        }
+        // and stands: the car swings on its springs, the couplings run out one after the other, air
+        const float t = BRAKE_T - .02f;
+        thump(w, t, 92, 51, 30, 21, .6f), puff(w, t, 128, .8f, 21, .7f, .003f), puff(w, t, 330, .7f, 34, .75f, .002f), clack(w, t + .004f, .42f, .75f, 1.6f), clack(w, t + .019f, .58f, .4f, 1.3f);
+        for (float q : {.071f, .118f, .203f, .262f}) clack(w, t + q * r.r(.93f, 1.07f), r.r(.4f, .6f), .75f * expf(-q * 6)), thump(w, t + q, 105, 62, 40, 30, .7f * expf(-q * 6));
+        puff(w, t + .13f, 3900, .5f, 6.5f, .42f, .06f), puff(w, t + .13f, 1500, .6f, 10, .21f, .04f);
+        rub(w, t + .20f, .34f, 330, 240, .30f, 1);  // a spring
+        room(w, .18f);  // it happens in a tube
+        squash(w, .75f);
+        for (size_t i = 0, n = w.size(), f = (size_t)(.25f * SR); i < f; i++) w[n - 1 - i] *= (float)i / f;
         put(std::move(w), .7f);
       }
       break;
@@ -52843,24 +53531,51 @@ void Smith::things(int kind) {
         put(std::move(w), 1);
       }
       break;
+    // Three trumpets on one valve that has not been looked after since 1964: first only air, then the plates begin to swing, flat, and pull themselves up to their
+    // notes. No two of them agree
     case SX_TRAINHORN:
-      for (int v = 0; v < 2; v++) {  // two trumpets on the roof
-        Wave w = len(2.2f);
-        static const float f[] = {277.2f, 349.2f, 415.3f};
-        float p[3] = {};
-        Svf a, b;
-        a.set(2300, .8f), b.set(780, 1.6f);
+      for (int v = 0; v < 2; v++) {
+        Wave w = len(2.75f);
+        static const float F[] = {309.6f, 372.9f, 491.2f}, late[] = {.018f, .047f, .031f}, B[] = {930, 1130, 1480}, C[] = {1880, 2350, 2790};
+        float p[3] = {}, hit[3] = {1, 1, 1}, off[3] = {}, P[3] = {}, air_ = 0, fl = 0, flT = 0, wob[3] = {};
+        Svf a[3], b[3], c[3], h, l;
+        for (int k = 0; k < 3; k++) a[k].set(F[k] * 1.6f, .8f), b[k].set(B[k], 2.4f), c[k].set(C[k], 2.0f);
+        h.set(3400, .5f), l.set(5200, .6f);
         for (size_t i = 0; i < w.size(); i++) {
-          const float t = i / SR, e = v ? smooth(0, .05f, t) * smooth(.42f, .35f, t) + smooth(.55f, .60f, t) * smooth(1.9f, 1.75f, t) : smooth(0, .06f, t) * smooth(1.85f, 1.65f, t);
-          float x = 0;
-          for (int k = 0; k < 3; k++) {
-            p[k] += f[k] * (.975f + .025f * std::min(1.f, e)) / SR;
-            p[k] -= floorf(p[k]);
-            x += tanhf(4 * osc(p[k]) + 1.6f * osc(p[k] * 2 + .13f) + .3f * nz());
+          const float t = i / SR;
+          if (i % 32 == 0) {
+            const bool open = v ? t < .36f || (t > .56f && t < 1.76f) : t < 1.72f;
+            air_ += ((open ? 1.f : 0.f) - air_) * (open ? .040f : .020f);  // the pipe fills in 20 ms and runs empty in 40
+            if (r.chance(.05f)) flT = r.r(-1, 1);
+            fl += (flT - fl) * .05f;
+            for (int k = 0; k < 3; k++) {
+              const float q = air_ * (1 + .10f * fl) * (1 + .08f * wob[k]);
+              wob[k] = clampf(wob[k] + .10f * nz(), -1, 1) * .99f;
+              const float to = q > .5f ? q : 0;  // below that the plate stays on its seat
+              P[k] += (to - P[k]) * (to > P[k] ? .010f + .003f * k : .040f) * (t > late[k] ? 1 : 0);
+              off[k] = 1 - .10f * expf(-P[k] * 4.2f) + .006f * fl * P[k] + .003f * wob[k];
+            }
           }
-          x = a.lp(x * e);
-          w[i] = x + b.bp(x) * .9f;
+          float x = 0;
+          const float n = nz();
+          for (int k = 0; k < 3; k++) {
+            p[k] += F[k] * off[k] / SR;
+            if (p[k] >= 1) p[k] -= 1, hit[k] = 1 + .15f * nz(), p[k] += .013f * nz();
+            const float q = P[k], s = osc(p[k]), y = tanhf((.9f + 6.5f * q * q) * (s + .28f * osc(2 * p[k] + .1f) - .30f)) + .30f * q;  // the plate is shut longer than it is open
+            const float z = (y * q * hit[k] + n * q * .34f * std::max(0.f, s));
+            x += a[k].bp(z) * .45f + b[k].bp(z) * 1.8f + c[k].bp(z) * 2.2f + z * .22f;
+          }
+          w[i] = l.lp(x) * .8f + h.bp(nz()) * .22f * air_ * (1.15f - .8f * std::min(1.f, P[0]));  // breath, most of it before the note
         }
+        squash(w, .7f);
+        // the tunnel answers: its mouth, the far wall, the bend, each one duller than the last
+        Wave e = w;
+        static const float at[] = {.047f, .113f, .171f, .246f, .331f, .437f, .561f, .702f}, G[] = {.30f, .27f, .24f, .22f, .19f, .15f, .11f, .07f};
+        for (int k = 0; k < 8; k++) {
+          if (k == 1 || k == 3 || k == 5) lopass(e, 2300 - 330.f * k);
+          lay(w, at[k], e, G[k]);
+        }
+        for (size_t i = 0, n = w.size(), f = (size_t)(.3f * SR); i < f; i++) w[n - 1 - i] *= (float)i / f;
         put(std::move(w), .8f);
       }
       break;
@@ -52875,6 +53590,7 @@ void Smith::things(int kind) {
         put(std::move(w), .85f);
       }
       break;
+    // A motor with a lopsided weight, in a plastic box, against a thigh. The box jumps and comes down when it likes, on cloth, on the leg, on the keys next to it
     case SX_BUZZ: {  // a motor with a lopsided weight, against a thigh
       Wave w = len(1.5f);
       float p = 0;
@@ -55961,6 +56677,7 @@ struct Cave {
   float dread = 0, drip = 0, rats = 0;  // the dark end of the room tone; drops and squeaks a second
   int score = 0;                // 0 silence, 1 calm, 2 tension, 3 fight, 4 boss, 5 dead
   float heat = 0;               // 0..1 inside a score
+  float volt = 0;               // 1 while the rail gun in his hands winds up
   float talk = 0;               // the loudspeaker is saying something: everything that hums steps back
 };
 
@@ -57021,8 +57738,8 @@ struct Mixer {
     const float *d = nullptr;
     int n = 0, wait = 0;
     float pos = 0, step = 1, gl = 0, gr = 0, last = 0, a = 1, lp = 0, lp2 = 0, echo = 0, rank = 0, wet = .20f, slow = 1;
-    bool near = false;
-  };  // rank: who has to make room first. slow: the world's pitch when it began. near: at the listener's own place, never muffled by the car around him
+    bool near = false, tied = false, ends = false;
+  };  // rank: who has to make room first. slow: the world's pitch when it began. near: at the listener's own place, never muffled by the car around him. tied: ends when what makes it ends, and then does not come back
   Ev ring[QN];
   std::atomic<uint32_t> head{0}, tail{0};
   Post post;
@@ -57069,10 +57786,9 @@ struct Mixer {
         ferryT = 30, thunT = 20, farT = 12, farE = 0, farP = 0, inL[2] = {}, inR[2] = {}, tuneE = 0, tuneP = 0, rl1[2] = {}, rr1[2] = {}, mGain = 0,
         was[2] = {}, gone[2] = {};
   int heard = 0, workKind = 0;
-  float sawG = 0, sawP = 0, sawR = 0, sawL = 0, sawPh = 0, sawK = 1, sawC = 0, jetG = 0, jetP = 0, jetD = 1, jetLp = 0;
-  float sawHunt = 0, sawJ = 1;
-  bool sawOdd = false;
-  Svf fs[4], fj[3];
+  float sawG = 0, sawP = 0, sawR = 0, sawL = 0, jetG = 0, jetP = 0, jetD = 1, jetLp = 0;
+  TwoStroke saw_;
+  Svf fj[3];
   std::vector<float> echo = std::vector<float>(ECHO, 0.f);
   uint32_t ew = 0;
   float eTap[6] = {9000, 9000, 9000, 9000, 9000, 9000}, eGain[6] = {}, eLp = 0;
@@ -57178,6 +57894,7 @@ struct Mixer {
     b->gr = vol * (pan < 0 ? 1 + .75f * pan : 1);
     b->a = 1 - .95f * sqrtf(sat(dull));
     b->near = near;
+    b->tied = t == SX_RAILCHARGE;
     b->echo = tr.echo;
     b->rank = tr.rank;
     b->wet = wet;
@@ -57568,37 +58285,17 @@ struct Mixer {
       }
       add(x, n, fg0 * .42f, fireG * .42f, fireP, .15f, wl, wr);
     }
-    // the chain saw: a small two-stroke that misses a beat when it idles, the chain on its rail, and whatever the teeth are in
+    // the chain saw. It is started from cold each time
     const float sg0 = ease(sawG, in.saw, 14);
     ease(sawP, in.sawPan, 10);
     ease(sawR, in.sawRev, 22);
     ease(sawL, in.sawLoad, 18);
     if (sawG > .002f) {
-      sawHunt += (nz() - sawHunt) * .004f;  // the governor hunts: it never holds a note
-      const float hz = (41 + 148 * sawR) * (1 - .24f * sawL) * (1 + 1.2f * sawHunt) * in.slow, e0 = 6.5f - 3.4f * sawR, tooth = hz * 5.02f / SR;
-      fs[0].set(190 + 300 * sawR, 1.5f);
-      fs[1].set(760 + 1250 * sawR - 280 * sawL, 1.2f);
-      fs[2].set(3300 + 2100 * sawR, .8f);
-      fs[3].set(1500 + 900 * sawR, 2.2f);
       float x[CH];
-      for (int i = 0; i < n; i++) {
-        sawPh += hz * sawJ / SR;
-        if (sawPh >= 1) {
-          sawPh -= 1;
-          sawJ = 1 + .035f * nz();
-          sawK = .72f + .5f * uni();
-          if (sawR < .3f && uni() < .22f) sawK *= .2f;
-          if (sawR > .6f && sawL < .3f && (sawOdd = !sawOdd)) sawK *= .5f;  // racing with nothing to cut it only fires every other stroke, which is the burble
-        }
-        sawC += tooth;
-        if (sawC >= 1) sawC -= 1;
-        const float w = nz(), d = expf(-sawPh * e0), pop = sawPh < .09f ? osc(sawPh * 5.5f) : 0, q = (pop * 2.6f + w * d * .55f) * sawK;
-        x[i] = tanhf((fs[0].bp(q) * 1.7f + fs[1].bp(q) * 1.1f + (sawC - .5f) * .16f * sawR + fs[2].bp(w) * (.03f + .24f * sawR * (.6f + .4f * osc(sawC))) +
-                      fs[3].bp(w * (.4f + .6f * (sawC < .5f))) * 1.5f * sawL) *
-                     1.5f);
-      }
-      add(x, n, sg0 * .40f, sawG * .40f, sawP, .10f, wl, wr);
-    }
+      saw_.play(x, n, sawR, sawL, in.slow, nz);
+      add(x, n, sg0 * .30f, sawG * .30f, sawP, .10f, wl, wr);
+    } else if (saw_.hz > 0)
+      saw_ = TwoStroke();
     // a rocket on its motor
     const float jg0 = ease(jetG, in.jet, 20);
     ease(jetP, in.jetPan, 16);
@@ -58050,6 +58747,14 @@ struct Mixer {
     }
     for (auto &q : vs) {
       if (!q.d) continue;
+      if (q.tied && in.below.volt <= 0 && q.pos > 2000) q.ends = true;  // the rail gun has gone off, or he has let go of it
+      if (q.ends) {
+        q.gl *= .97f, q.gr *= .97f;
+        if (q.gl + q.gr < .002f) {
+          q.d = nullptr;
+          continue;
+        }
+      }
       int i = std::min(q.wait, n);
       q.wait -= i;
       const float step = q.step * clampf(in.slow / q.slow, .2f, 4), a = q.a, b = sat(q.a * 2.2f), gl = q.gl * .62f, gr = q.gr * .62f, eg = (gl + gr) * q.echo, sg = (gl + gr) * q.wet;
@@ -59423,6 +60128,7 @@ struct Held {
   float t = 0, reloadT = -1, swapT = 0, heat = 0, aim = 0, fuel = 1;
   float rev = 0, bite = 0, charge = 0;  // the saw's throttle and how hard it cuts, the rail gun's charge, all 0..1
   bool running = false;                 // the saw's engine
+  bool hums = false;                    // the rail gun is winding up and can be heard
 };
 static Held held;
 void gunsOpen();                  // a new descent
@@ -150642,6 +151348,10 @@ static void foreArm(MB &b, bool long_, vec3 skin, vec3 cloth, bool left) {
                        T[] = {.0165f, .0182f, .0190f, .0200f, .022f, .026f, .031f, .0350f, .038f, .0400f, .0415f, .042f, .042f, .042f};
     for (int i = 0; i < 14; i++) g[i] = {{X[i], -.001f * i * .3f, 0}, {0, 0, W[i]}, {0, T[i], 0}, skin * (1 - .06f * (i & 1)), M_SKIN, .55f};
     b.loft(g, 14, 22);
+    Ring up[7];  // the rolled sleeve and what goes on to the shoulder: a long look at a gun turns the elbow into the picture
+    static const float UX[] = {-.286f, -.290f, -.306f, -.322f, -.334f, -.50f, -.72f}, UW[] = {.0450f, .0515f, .0535f, .0530f, .0505f, .056f, .064f};
+    for (int i = 0; i < 7; i++) up[i] = {{UX[i], -.004f, 0}, {0, 0, UW[i]}, {0, UW[i] * .95f, 0}, cloth * (i < 4 ? .85f : 1.f), M_CLOTH, .92f};
+    b.loft(up, 7, 22);
   } else {
     std::vector<Ring> g;
     Rng r(left ? 5 : 9);
@@ -150651,6 +151361,10 @@ static void foreArm(MB &b, bool long_, vec3 skin, vec3 cloth, bool left) {
       const float w = lerp(.0325f, .056f, powf(u, .8f)) + (cuff ? -.0022f * (1 - u / .075f) : .0018f) + fold, t = lerp(.0250f, .051f, powf(u, .8f)) + (cuff ? -.0022f * (1 - u / .075f) : .0018f) + fold;
       const float tw = .25f * sinf(u * 9 + (left ? 1.f : 0.f)) * (1 - cuff);
       g.push_back({{x, -.0015f, .0012f * sinf(u * 21)}, {fold * tw * 4, 0, w}, {fold * 1.5f, t, 0}, cloth * (cuff ? .82f : 1 - .10f * sat(-fold * 400)), M_CLOTH, .92f});
+    }
+    for (int i = 1; i <= 9; i++) {  // over the elbow and on to the shoulder: a long look at a gun, or a shell going in, turns it into the picture
+      const float u = i / 9.f, fold = .0022f * sinf(i * 2.4f) * (1 - .4f * u);
+      g.push_back({{-.434f - .286f * u, -.0015f, .0012f * sinf(21.f + 9 * u)}, {0, 0, .0578f + .008f * u + fold}, {0, .0528f + .010f * u + fold, 0}, cloth * (1 - .10f * sat(-fold * 400)), M_CLOTH, .92f});
     }
     b.loft(g.data(), (int)g.size(), 26, false);
     b.st = S(cloth * .25f, M_CLOTH, .95f);  // the dark inside of the cuff
@@ -151754,7 +152468,7 @@ static void fire(int arm, float k = 1) {
     c[0] = mz, c[1] = end;
     fxArc(c, 2);
     fxTracer(mz, end, arm);
-    snd.play(SX_RAILSHOT, .86f, 0, lerp(1.25f, 1, k));
+    snd.play(SX_RAILSHOT, 1, 0, lerp(1.25f, 1, k));
     noiseAt(SX_ARC, end, .8f);
   } else {
     for (int i = 0; i < g.shots; i++) {
@@ -152205,13 +152919,14 @@ void gunsTick(const Input &in, float dt) {
   else if (a == AR_RAIL) {
     const bool can = ready && !ar.loading && ar.wait <= 0 && ar.mag[a] > 0;
     if (can && down) {
-      if (held.charge <= 0) snd.play(SX_RAILCHARGE, .9f, 0, st.rate);
+      if (held.charge <= 0 || !held.hums) snd.play(SX_RAILCHARGE, .75f, 0, st.rate);  // also when he pulls again before the last of it has drained
+      held.hums = true;
       held.charge += dt / .72f * st.rate;
       if (held.charge >= 1) fire(a), held.charge = 0, ar.wait = g.gap;
     } else if (can && !down && held.charge > .35f)
       fire(a, held.charge), held.charge = 0, ar.wait = g.gap;
     else
-      held.charge = std::max(0.f, held.charge - dt * 3);
+      held.charge = std::max(0.f, held.charge - dt * 3), held.hums = false;
     fnow[F_VX] = rnd.r(-1, 1) * held.charge, fnow[F_VY] = rnd.r(-1, 1) * held.charge;
     if (held.charge > .2f) me.shake = std::max(me.shake, .10f * held.charge);
   } else {
@@ -155480,7 +156195,7 @@ struct Ear {
   float wall[6] = {3, 6, 40, 40, 3, 1.7f};
   int probe = 0;
   float hpWas = 100;
-  float saw = 0, sawRev = 0, sawLoad = 0;
+  float saw = 0, sawRev = 0, sawLoad = 0, sawAge = 9, volt = 0;  // sawAge: seconds since it caught
   const char *text = nullptr;  // what the loudspeaker is saying, and for how much longer
   float slow = 1, marcyT = 0, tileT = 0, textT = 0, far_ = 1;  // far_: how much of the platform he still hears. On the stairs it stays behind
 };
@@ -155533,6 +156248,7 @@ static void sound(int sfx, vec3 p, float vol, float pitch = 1, int var = -1, boo
 static void self(int sfx, float vol, float pitch = 1, float pan = 0, float wet = .22f, int var = -1) { give({sfx, var, vol, pan, pitch, 0, 0, true, aboard(me.p) ? wet * .3f : wet}); }
 
 void noiseSaw(float throttle, float load) {
+  if (ear.saw <= 0) ear.sawAge = 0;
   ear.saw = 1, ear.sawRev = throttle, ear.sawLoad = load;
   if (load > .35f && ear.teeth.n > .3f && ear.stone.take()) self(SX_SAWSTONE, .50f * sat(load), ear.r.r(.9f, 1.08f), .15f);  // not in flesh, so it is in the wall
 }
@@ -155610,7 +156326,7 @@ static void hearDead(float dt) {
     const vec3 chest = z.p + vec3{0, 1.1f * z.scale, 0};
     if (lost > .5f) {
       if (ear.saw > .5f && d < 3) {
-        if (ear.teeth.take()) sound(SX_SAWBITE, chest, 1, pop * .97f);
+        if (ear.teeth.take()) sound(SX_SAWBITE, chest, .8f, pop * .97f);
       } else if (held.arm != AR_BAT && ear.meat.take())
         sound(SX_FLESH1 + (int)ear.r.i(3), chest, .50f + .35f * sat(lost / 70), pop);
     }
@@ -155808,6 +156524,7 @@ static void hearStory(float dt) {  // phases, the train, the loudspeaker, how af
   ear.calmT = ear.alive ? 0 : ear.calmT + dt;
   ear.wool = std::max(0.f, ear.wool - dt * .45f);
   ear.saw = std::max(0.f, ear.saw - dt * 5);
+  ear.sawAge += dt;
   if ((ear.creak -= dt) < 0) ear.creak = ear.r.r(16, 40), sound(SX_GROAN, {me.p.x + ear.r.r(-30, 30), 4, 3}, .16f, ear.r.r(.6f, .8f), -1, false);
 }
 
@@ -155981,7 +156698,15 @@ void noiseScene(Scene &s) {
   }
   if (doors) b.wind = std::max(b.wind, .03f);
   // the saw in his hands
-  if (ear.saw > 0) s.saw = (.26f + .24f * ear.sawRev + .10f * ear.sawLoad) * sat(ear.saw * 4), s.sawPan = .18f, s.sawRev = ear.sawRev, s.sawLoad = ear.sawLoad;
+  if (ear.saw > 0) {
+    // SX_SAWSTART has an engine of its own in it. This one takes over where that one settles down, or, when he squeezes, once that one has revved up: there must not be two
+    const float here = std::max(smooth(1.15f, 1.65f, ear.sawAge), smooth(.62f, .92f, ear.sawAge) * smooth(.25f, .7f, ear.sawRev));
+    s.saw = (.26f + .24f * ear.sawRev + .10f * ear.sawLoad) * sat(ear.saw * 4) * here, s.sawPan = .18f, s.sawRev = ear.sawRev, s.sawLoad = ear.sawLoad;
+  }
+  // the rail gun: its hum lives as long as the charge grows
+  const float volt = held.arm == AR_RAIL ? held.charge : 0;
+  b.volt = volt > 0 && volt >= ear.volt ? 1 : 0;
+  ear.volt = volt;
   // his own state
   const float hurt = sat((38 - me.hp) / 30) * (run.phase == DEAD ? 0 : 1);
   b.heart = hurt > 0 ? 1.15f + .95f * hurt : 0;
