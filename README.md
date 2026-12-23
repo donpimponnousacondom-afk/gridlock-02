@@ -1,5 +1,9 @@
 # GRIDLOCK ’02 footage
 
+**West 46th · 45 s**   [Download the launch trailer in SDR](./launch.mp4) · [IFONE in portrait](./ifone-vertical.mp4)
+
+Five Hondas, a folding phone and a demolition crew. The soundtrack, *Green Wave*, uses the IFONE Sublevel synth at 144 BPM. The engine sounds and impacts come from the game.
+
 These are the films and stills for the [Honda garage](https://github.com/OminousIndustries/gridlock-02/pull/4), [Lott Demolition](https://github.com/OminousIndustries/gridlock-02/pull/5) and [IFONE](https://github.com/OminousIndustries/gridlock-02/pull/7).
 
 **Meet the cast.** [Watch Times Square at night](./after-hours.mp4), [see the sixteen portraits](./portraits.jpg) or [compare the two versions of the animation](./motion-test.mp4) from matching camera positions.
