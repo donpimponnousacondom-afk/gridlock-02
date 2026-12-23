@@ -5178,9 +5178,9 @@ class Turn {
 
 class Atlas_ {
   constructor() {
-    this.loaded = false; this.follow = true; this.going = false; this.search = false; this.headUp = false; this.have = false; this.pressed_ = false;
+    this.loaded = false; this.follow = true; this.going = false; this.search = false; this.headUp = false; this.have = false; this.panFromMap = false;
     this.x = 0; this.z = 0; this.k = .9; this.a = 0; this.ask = 0; this.tox = 0; this.toz = 0; this.total = 0; this.done = 0; this.dt = 0; this.pinT = 0;
-    this.cat = -1; this.leg = 0;
+    this.cat = -1; this.leg = 0; this.pressLayout = 0;
     this.toName = ""; this.query = "";
     this.me = new Fix();
   }
@@ -5535,8 +5535,20 @@ function mapsWidget(x, y, w, h) {
     S.act = A_MAPS;
   }
 }
+function mapZoomY() { return (G.have ? 640 : 780) - 214; }
+function mapLayout() { return G.search ? 3 : G.going ? 2 : G.have ? 1 : 0; }
+function mapSurface(x, y) {
+  const top = G.going ? 150 : 112, low = G.have ? 658 : 800;
+  // A near miss beside Zoom should not replace a route with a dropped marker.
+  return within(x, y, 0, top, 720, low - top) && !within(x, y, 640, mapZoomY(), 80, 210);
+}
 function mapsDraw() {
   mapsLoad();
+  // Arrival and Escape can move the toolbar while a finger is still down.
+  if (P.hit) {
+    G.pressLayout = mapLayout();
+    G.panFromMap = uiOn && !G.search && mapSurface(P.sx, P.sy);
+  }
   mapsTrack(dtNow);
   const was = uiOn, modal = G.search;
   if (hasKey(KEY_BACK)) {
@@ -5549,15 +5561,11 @@ function mapsDraw() {
     } else
       pressed.push(KEY_BACK);
   }
-  uiOn = was && !modal;
-  // hands on the map
-  const top = G.going ? 150 : 112, low = G.have ? 658 : 800;
-  const by = (G.have ? 640 : 780) - 214;
-  // A near miss beside Zoom should not replace a route with a dropped marker.
-  const fromControls = within(P.sx, P.sy, 640, by, 80, 210);
-  const onMap = !fromControls && gestureInside(0, top, 720, low - top) && !within(P.x, P.y, 640, by, 80, 210);
-  // A pan belongs to the surface where it began, even if it leaves that surface.
-  if (!fromControls && held(0, top, 720, low - top) && P.drag) {
+  // A release may not tap a newly exposed control. A pan keeps its starting surface.
+  uiOn = was && !modal && (!P.up || G.pressLayout == mapLayout());
+  const by = mapZoomY();
+  const onMap = G.panFromMap && mapSurface(P.x, P.y);
+  if (uiOn && G.panFromMap && P.down && P.drag) {
     G.follow = false;
     const c = cos(-G.a), s = sin(-G.a), dx = P.dx / G.k, dy = P.dy / G.k;
     G.x -= dx * c - dy * s;
