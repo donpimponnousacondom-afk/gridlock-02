@@ -1,6 +1,6 @@
 # GRIDLOCK ’02 footage
 
-**West 46th · 45 s**   [Download the launch trailer in SDR](./launch.mp4) · [IFONE in portrait](./ifone-vertical.mp4)
+**West 46th · 45 s**   [Download the launch trailer in SDR](./launch.mp4) · [HDR10](./launch-hdr.mp4) · [IFONE in portrait](./ifone-vertical.mp4) · [4K cover](./west-46th.png)
 
 Five Hondas, a folding phone and a demolition crew. The soundtrack, *Green Wave*, uses the IFONE Sublevel synth at 144 BPM. The engine sounds and impacts come from the game.
 
