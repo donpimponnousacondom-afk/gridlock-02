@@ -357,6 +357,7 @@ namespace plat {
 
 enum class Do {
   KEY,     // code: a Mac key code, which is what the game's key table speaks; down, again (auto-repeat)
+  TEXT,    // x: a character as the player's keyboard writes it, in UTF-16; code: its key; again
   MODS,    // down: shift, again: control
   BUTTON,  // code: 0 left, 1 right; down; x, y
   POINT,   // x, y: the pointer, in pixels from the top left of the picture
@@ -365,6 +366,7 @@ enum class Do {
   CLOSE,   // down: asked for on the keyboard; again: Windows is shutting down
   RELEASE, // another window took the mouse
   AWAY,    // another program has the keyboard now
+  LAYOUT,  // the keys write something else now
   PLACE,   // the picture may have another size, or be on another screen
   TICK     // time for a picture, while Windows itself is busy moving or resizing the window
 };
@@ -59018,7 +59020,7 @@ struct OS {
   void pointer(int phase, num x, num y);  // 0 down 1 move 2 up 3 cancel
   void wheel(num dy);           // + scrolls down
   void key(int code, bool down);
-  void text(char c);            // printable ASCII
+  void text(int c);             // a Unicode code point, see sysText()
   void tick(num dt);
   const Frame &draw();
   bool ready() const;           // unlocked
@@ -87157,7 +87159,7 @@ struct Places {
       earned += d;
       snd.play(SX_CASH, .7f);
       snd.play(SX_CHEER, .8f);
-      gDash.say(fmt("%s  %d/%d", j.name, jumps, JUMP_N), fmt("%.0f ft, %.1f s in the air. $%s. Z: watch it again", flyD * 3.28f, airT, commas(d).c_str()),
+      gDash.say(fmt("%s  %d/%d", j.name, jumps, JUMP_N), fmt("%.0f ft, %.1f s in the air. $%s", flyD * 3.28f, airT, commas(d).c_str()),
                 0xffd84a, 4.5f);
       if (jumps == JUMP_N) pay(15000, "Every jump in two states");
     } else
@@ -89695,7 +89697,7 @@ void Missions::taxi(float dt) {
       a.on = false;
       return;
     }
-    goal(a.home, "Pick up the fare. E: end the shift", 2);
+    goal(a.home, "Pick up the fare. [E] End the shift", 2);
     if (d < 9 && len(hero.v) < 1.2f) {
       a.walk(c->at({-.4f, 0, c->local(a.p).z > 0 ? 1.5f : -1.5f}), 2.4f);
       if (d < 2.6f) {
@@ -89856,7 +89858,7 @@ void Missions::vigil(float dt) {
       }
     }
     drv[0].drive(*q, mark[0], {0, 0, 0}, (14.f + std::min(level, 8) * .8f) * (len(fw) > 110 ? .55f : 1.f), true, dt);
-    goal(q->p, "Ram the suspect's car, or box it in. E: hand in the badge", 1.5f);
+    goal(q->p, "Ram the suspect's car, or box it in. [E] Hand in the badge", 1.5f);
     gDash.meter = sat((q->health - .5f) * 2);
     gDash.meterName = "SUSPECT";
     if (num[0] <= 0) {
@@ -90169,7 +90171,7 @@ void Missions::idle(float dt) {
   }
   for (int i = 0; i < SPOT_N; i++)
     if (spot(SPOTS[i].p, 0xff8ad0, BI_SKATE, SPOTS[i].name, fmt("%s, %s points", SPOTS[i].name, commas(SPOTS[i].score).c_str()),
-             hero.mode == PM_BOARD || (c && c->kind == VK_BMX), "bring the board (G) or a BMX", 2.2f)) {
+             hero.mode == PM_BOARD || (c && c->kind == VK_BMX), "bring the board [G] or a BMX", 2.2f)) {
       sideBegin(TRICKS, i);
       return;
     }
@@ -91193,7 +91195,9 @@ struct Ink {
     float w = keyW(k, s), h = s * 1.62f;
     box(x, y - h * .5f + s * .16f, w, h, s * .34f, C(0x6e6757));
     box(x, y - h * .5f, w, h, s * .34f, C(face), {0, 0, 0, -1}, s * .07f, C(0xffffff));
-    text(FN_CAPS, s, x + w * .5f, y, C(0x15131a), mark(k), 0);
+    const std::string m = mark(k);
+    const bool sign = m.size() == 1 && strchr(",.;'", m[0]);  // on a French keyboard the map is on the comma: at the size of a letter that is a speck
+    text(FN_CAPS, sign ? s * 1.6f : s, x + w * .5f, sign && m[0] != '\'' ? y - s * .22f : y, C(0x15131a), m, 0);
     return w;
   }  // a keycap; returns its width
   float keysW(const std::string &l, float s) const {
@@ -91254,7 +91258,7 @@ struct KeySheet {
 };  // brief: the strip at the foot of the screen, most important first
 static const KeySheet &keySheet(int g) {
 #ifdef __APPLE__
-  static const char *const fullKey = "CMD F";
+  static const char *const fullKey = "CMD-F";  // one cap: the menu goes by the letter and not by the place
 #else
   static const char *const fullKey = "F11";
 #endif
@@ -91301,7 +91305,8 @@ static const KeySheet &keySheet(int g) {
           {"S", "Brake"},
           {"A D", "Steer, spin in the air"},
           {"SPACE", "Hold, let go to ollie"},
-          {"SHIFT", "Hold: manual, W S balance"},
+          {"SHIFT", "Hold: manual"},
+          {"W S", "Balance a manual"},
           {"A D", "Balance on a rail"},
           {"E", "Grab a car's bumper"}}},
         {"FLIPS IN THE AIR",
@@ -91323,7 +91328,8 @@ static const KeySheet &keySheet(int g) {
           {"S", "Brake"},
           {"A D", "Steer, spin in the air"},
           {"SPACE", "Hold, let go: bunny hop"},
-          {"SHIFT", "Manual, W S balance"},
+          {"SHIFT", "Manual"},
+          {"W S", "Balance a manual"},
           {"SPACE", "Hold at a wall: wall ride"},
           {"A D", "Balance on a rail"}}},
         {"IN THE AIR",
@@ -91348,7 +91354,8 @@ static const KeySheet &keySheet(int g) {
           {"A D", "Lean into the bend"},
           {"SPACE", "Rear brake: slide"},
           {"W SPACE", "Standing: burnout"},
-          {"SHIFT", "Wheelie, W S balance"},
+          {"SHIFT", "Wheelie"},
+          {"W S", "Balance a wheelie"},
           {"S SHIFT", "Stoppie"}}},
         {"IN THE AIR",
          {{"S", "Backflip"},
@@ -92431,7 +92438,7 @@ struct Hud {
                       {"In the air: [S] [W] flip the bike, [J] [K] [L] are tricks", false, 0, -999},
                       {"Hold SHIFT when you land: a manual keeps the combo going", false, 0, -999},
                       {"Press M for the city map: jobs, shops, your own pin", false, 0, -999},
-                      {"Hold Q or the right mouse button to shoulder it, J fires. Most walls give way, and the low houses fall", false, 0, -999},
+                      {"Hold Q or the right mouse button to shoulder it, [J] fires. Most walls give way, and the low houses fall", false, 0, -999},
                       {"Hold J against a wall until you have a doorway. Trees, cars and lamp posts go faster", false, 0, -999}};
   int lesson = -1;
   float lessonT = 0, quiet = 0, wallT = 0;
@@ -94944,11 +94951,11 @@ struct Front {
       ink.text(FN_STEN, 20, x + w - 18, yy, C(0xffffff), f[pick[i]].second, 1);
     }
     if (!gDash.task.empty()) {
-      auto l = ink.wrap(FN_BODY, 18, gDash.task, w - 60);
+      auto l = Hud::set(18, gDash.task, w - 60);
       float yy = y - 28 + h + 12, hh = 16 + l.size() * 22.f;
       ink.plate(x, yy, w, hh, .80f, 7);
       ink.stripes(x, yy, 9, hh, 0, 11, C(Ink::CAB), C(Ink::NIGHT));
-      for (size_t i = 0; i < l.size(); i++) ink.text(FN_BODY, 18, x + 24, yy + 19 + i * 22, C(Ink::PAPER), l[i]);
+      for (size_t i = 0; i < l.size(); i++) Hud::lay(l[i], x + 24, yy + 19 + i * 22, 18, C(Ink::PAPER));
     }
   }
   void stats(float x, float y, float w) {
@@ -95882,14 +95889,15 @@ num para(const Str &s, num x, num y, num size, num weight, int c, num room, num 
   return lead * len(l);
 }
 Str ascii(const Str &s) {  // UTF-8 folded to what the typeface has
-  const Str from = "AAAAAAACEEEEIIIIDNOOOOO\204OUUUUYPsaaaaaaaceeeeiiiidnooooo\205ouuuuypy";
+  const Str from = "AAAAAAACEEEEIIIIDNOOOOO\204OUUUUYPsaaaaaaaceeeeiiiidnooooo\205ouuuuypy"  // U+00C0 to U+017F
+                   "AaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIiIiJjKkkLlLlLlLlLlNnNnNnnNnOoOoOoOoRrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs";
   Str o;
   for (int i = 0; i < len(s); i++) {
     const int c = ord(s, i);
     if (c < 127) o += c < 32 ? Str(" ") : sub(s, i, 1);
-    else if (c == 0xC3 && i + 1 < len(s)) {
+    else if (c >= 0xC3 && c < 0xC6 && i + 1 < len(s)) {
       const int d = ord(s, i + 1) - 128;
-      o += d >= 0 && d < 64 ? sub(from, d, 1) : Str("?");
+      o += d >= 0 && d < 64 ? sub(from, (c - 0xC3) * 64 + d, 1) : Str("?");
       i++;
     } else if (c >= 0xC0) {
       while (i + 1 < len(s) && ord(s, i + 1) >= 128 && ord(s, i + 1) < 0xC0) i++;
@@ -101075,8 +101083,18 @@ num parseSum() {
   return v;
 }
 bool calcInRange(num v) { return fabs(v) < 1e300; }
+// A comma is the point, as in most of Europe. Ahead of three digits it may mean thousands: there it stays, and the sum is refused, not guessed.
+Str points(Str s) {
+  for (int i = 0; i < len(s); i++) {
+    if (ord(s, i) != ',') continue;
+    int n = i + 1;
+    while (n < len(s) && ord(s, n) >= '0' && ord(s, n) <= '9') n++;
+    if (n != i + 4) s = sub(s, 0, i) + "." + sub(s, i + 1);
+  }
+  return s;
+}
 num work(const Str &s) {  // sets wrong
-  src = s;
+  src = points(s);
   pos = 0;
   wrong = false;
   C.note = "";
@@ -101893,7 +101911,7 @@ const Str GUIDE[] = {
     "Everything on it is kept as sixteen numbers between 0 and 1, plus what it was to begin with. Sixteen is a bar of music, the columns of a photo, the legs of a drive, the words of a sentence. So every app needs to learn only one thing, and ten apps get along in every combination.",
     "#Try this", "1. Take a photo. Touch the band at the top, then \"Put it on\". Open Sublevel, touch the band, tap the photo: that skyline is now a bassline.",
     "2. Put the pattern on, open Snake Cubed, take it: the beat grows as hedges.", "3. Work out 7 \204 19 in the Calculator and give it to Sublevel: 133 beats a minute.", "4. Drive round the block in Gridlock Mini, then mail the drive to Vic. He will have opinions.",
-    "#The apps", "Gridlock Mini: an island city from above. Six jobs, traffic, police, a paint shop that asks nothing. Arrows or WASD, Space, Shift, Enter. Or the stick and the buttons.",
+    "#The apps", "Gridlock Mini: an island city from above. Six jobs, traffic, police, a paint shop that asks nothing. Arrows, Space, Shift, Enter. Or the stick and the buttons.",
     "Snake Cubed: a garden on six sides. Up is always up in the picture. A whole pineapple is worth ten.", "Camera: live, with twelve pictures. If they cannot be saved, a yellow bar says so and why.",
     "OOrwell Maps: every street, the way there, turn by turn. Tap anywhere to go there.", "Mail: offline. Letters stay here. People answer.", "Calculator: brackets, functions, memory and a paper tape.",
     "Sublevel: eight voices of the 808 and 909 family, an acid line and chords, made up sample by sample. Space starts and stops.", "Walls: six wallpapers that are formulas, not films.",
@@ -103638,19 +103656,25 @@ void sysKey(int code, bool down) {
   if (down && len(pressed) < 40) pressed.push_back(code);
   keyOn[code] = down;
 }
+// A character that was typed, as a Unicode code point. The typeface has plain letters and signs only.
 void sysText(int c) {
-  if (S.closing || c < 32 || len(typed) >= 200) return;
+  static const int ALIKE[][2] = {{0xa0, ' '},     {0x202f, ' '}, {0xb4, '\''},   {0x2018, '\''}, {0x2019, '\''}, {0xab, '"'},   {0xbb, '"'},
+                                 {0x201c, '"'}, {0x201d, '"'}, {0x201e, '"'}, {0x2013, '-'},  {0x2014, '-'},  {0x2212, '-'},
+                                 {0x218, 'S'},  {0x219, 's'},  {0x21a, 'T'},    {0x21b, 't'},    {0x2c6, '^'},    {0x2dc, '~'}};
+  for (auto &a : ALIKE)
+    if (a[0] == c) c = a[1];
+  if (S.closing || c < 32 || c == 127 || len(typed) >= 200) return;
   if (c < 127) typed += chr(c);
   else if (S.app == A_CALC) {
-    // The browser supplies Unicode code points. Convert familiar operators to keypad glyphs.
+    // Convert familiar operators to keypad glyphs.
     // Keep an invalid token for unknown characters so two numbers cannot silently join.
     if (c == 0xd7 || c == 0xb7) typed += "*";
     else if (c == 0xf7) typed += "/";
-    else if (c == 0x2212) typed += "-";
+    else if (c == 0xb2) typed += "^2";
     else if (c == 0x3c0) typed += chr(0x8c);
     else if (c == 0x221a) typed += chr(0x8b);
     else typed += "?";
-  }
+  } else if (c < 0x800) typed += ascii(chr(0xC0 | c >> 6) + chr(128 | (c & 63)));  // letters go without their accents
 }
 // Closing apps still draw. Only the active editor can claim the keyboard.
 bool editingText() { return (S.app == A_MAIL && B.writing) || (S.app == A_MAPS && G.search); }
@@ -103671,7 +103695,7 @@ void OS::power(num u) { S.fold = clamp(u, 0, 1); }
 void OS::pointer(int phase, num x, num y) { sysPointer(phase, x, y); }
 void OS::wheel(num dy) { wheelY += dy; }
 void OS::key(int code, bool down) { sysKey(code, down); }
-void OS::text(char c) { sysText((uint8_t)c); }
+void OS::text(int c) { sysText(c); }
 void OS::tick(num dt) {
   sysTick(dt);
   if (wantClose) closeRequested = true;
@@ -104776,7 +104800,7 @@ struct Shell : Host {
   bool started = false, raised = false, pressed = false, camera = false, shifted = false;
   float motion = 0, t = 0, saveIn = 0, cursorVisible = 0, repeatIn = 0, zoom = 1, yaw = 0, pitch = 0, aspect = 16.f / 9, tall = 720;
   float touchAge = 1;
-  bool warned = false;
+  bool warned = false, writing = false;  // writing: the key that is down went down where there was something to write into
   int repeating = 0, forwarding[261] = {};
   vec2 cursor{360,420};
   bool active() const { return raised || motion > 0; }
@@ -105043,7 +105067,7 @@ struct Shell : Host {
     touchAge = 1;
     shifted = false;
   }
-  void type(int c) {
+  void type(int c) {  // as on a US keyboard
     char v = (char)c;
     if (shifted) {
       if (v >= 'a' && v <= 'z') v -= 'a' - 'A';
@@ -105053,6 +105077,15 @@ struct Shell : Host {
       }
     }
     os.text(v);
+  }
+  // What a key writes on the player's own keyboard; key: its place, as input() has it. The system repeats it (again) as long as the key is down. The phone has no type for
+  // Greek, Cyrillic, Hebrew and so on: there it is the Latin letter that is printed beside, the one a US keyboard has.
+  void text(int c, int key, bool again) {
+    if (!raised || !os.ready() || !os.wantsText()) writing = false;
+    else if (!again) writing = true;
+    if (!writing) return;
+    if (c < 0x370 || (c >= 0x1e00 && c < 0x2e80)) os.text(c);
+    else if (key >= 32 && key < 127) type(key);
   }
   void resetKeys() override {
     for (int &k : forwarding) k = 0;
@@ -105076,10 +105109,8 @@ struct Shell : Host {
     if (c == 27 && !os.ready()) { raised = false; return; }
     if (!raised || !os.ready()) return;
     const bool text = os.wantsText(), game = os.wantsKeys();
-    if (c >= 32 && c < 127 && text) {
-      type(c);
-      repeating = c;
-      repeatIn = .38f;
+    if (c >= 32 && c < 127 && text) {  // comes as text; a Backspace that is still down stops
+      repeating = 0;
       return;
     }
     int k = c == 27 ? KEY_BACK : c == 8 ? KEY_BKSP : c == 9 ? KEY_TAB : (c == '\r' || c == '\n') ? KEY_ENTER :
@@ -105090,7 +105121,7 @@ struct Shell : Host {
       if (!forwarded(k)) os.key(k, true);  // W and Up can be held at the same time
       forwarding[c] = k;
       if (text && c == 8) repeating = c, repeatIn = .38f;
-    } else if (c >= 32 && c < 127 && !game) type(c);
+    }
   }
   void frame(Input &in, float dt, bool allowed) {
     if (in.hit[K_PHONE] && allowed) {
@@ -105140,8 +105171,8 @@ struct Shell : Host {
         if (in.hit[K_AIM]) os.key(KEY_BACK, true), os.key(KEY_BACK, false);
         if (repeating && os.wantsText() && (repeatIn -= dt) <= 0) {
           repeatIn = .049f;
-          if (repeating == 8) os.key(KEY_BKSP, false), os.key(KEY_BKSP, true);
-          else type(repeating);
+          os.key(KEY_BKSP, false);
+          os.key(KEY_BKSP, true);
         }
       }
       // The game still advances at 120 Hz. A held key or shutter press must not escape on close.
@@ -105232,6 +105263,7 @@ static Shell phone;
 static void savePhone() { phone.quit(); }
 static bool takingKeys() { return phone.active(); }
 static void key(int code, bool down) { phone.input(code, down); }
+static void text(int c, int code, bool again) { if (phone.started) phone.text(c, code, again); }
 static void release() { if (phone.started) phone.release(); }
 }  // namespace IFone
 // ---- HEADHUNT, the other half: who offers what, when, and what Marcy has to say about it ----
@@ -105596,15 +105628,24 @@ struct CarPhoto {
     if (!guides) return;
     ink.begin(fb, w, h);
     auto gold = Ink::C(Ink::CAB), white = Ink::C(Ink::PAPER), film = Ink::C(Ink::NIGHT, .85f);
-    const float x = ink.W / 2, y = ink.H - 36;
+    float x = ink.W / 2, y = ink.H - 36;
     ink.box(22, 20, 198, 32, 4, film);
     ink.text(FN_CAPS, 16, 34, 36, gold, fmt("PHOTO   /   %d mm", mm(lens)));
     ink.text(FN_CAPS, 14, 208, 36, white, depth ? "SOFT" : "DEEP", 1);
     float tag = ink.width(FN_CAPS, 17, VEH[c.kind].name) + 24;
     ink.box(ink.W - tag - 22, 20, tag, 32, 4, film);
     ink.text(FN_CAPS, 17, ink.W - 34, 36, white, VEH[c.kind].name, 1);
-    ink.box(x - 350, y - 19, 700, 38, 5, film);
-    ink.text(FN_CAPS, 15, x, y, white, "MOUSE  Orbit     W S  Zoom     Q E  Lift     C  Angle     SPACE  Lens     R  Focus     TAB  Hide     ESC  Back", 0);
+    static const KeyRow keys[] = {{"MOUSE", "Orbit"}, {"W S", "Zoom"}, {"Q E", "Lift"}, {"C", "Angle"},
+                                  {"SPACE", "Lens"},  {"R", "Focus"},  {"TAB", "Hide"}, {"ESC", "Back"}};
+    auto wide = [](const KeyRow &r) { return ink.keysW(r.k, 12.5f) + 6 + ink.width(FN_BODY, 15, r.d) + 15; };
+    float all = -15;
+    for (auto &r : keys) all += wide(r);
+    x -= all / 2;
+    ink.box(x - 14, y - 19, all + 28, 38, 5, film);
+    for (auto &r : keys) {
+      ink.text(FN_BODY, 15, x + ink.keys(x, y, r.k, 12.5f) + 6, y, white, r.d);
+      x += wide(r);
+    }
     ink.flush();
   }
 };
@@ -161149,28 +161190,55 @@ struct Window {
     icon();
     labels();
   }
-  // Keys are taken by their place, so W A S D lie under the same fingers on every keyboard. What is printed on them differs: the system is asked, and the
-  // keycaps on the screen say Z Q S D in Paris. Letters the game has no type for stay as they are.
-  static void labels(const void *layout = nullptr) {
+  // Hands f the layout the player has chosen, and the function that reads it.
+  typedef OSStatus (*Translate)(const void *, uint16_t, uint16_t, uint32_t, uint32_t, uint32_t, uint32_t *, unsigned long, unsigned long *, UniChar *);
+  template <class F> static void layout(F f) {
     typedef CFTypeRef (*Current)();
     typedef CFTypeRef (*Property)(CFTypeRef, CFTypeRef);
-    typedef OSStatus (*Translate)(const void *, uint16_t, uint16_t, uint32_t, uint32_t, uint32_t, uint32_t *, unsigned long, unsigned long *, UniChar *);
     static const Current current = (Current)dlsym(RTLD_DEFAULT, "TISCopyCurrentKeyboardLayoutInputSource");
     static const Property property = (Property)dlsym(RTLD_DEFAULT, "TISGetInputSourceProperty");
     static const Translate translate = (Translate)dlsym(RTLD_DEFAULT, "UCKeyTranslate");
+    const CFTypeRef src = current && property && translate ? current() : nullptr;
+    if (!src) return;
+    if (const CFTypeRef d = property(src, CFSTR("TISPropertyUnicodeKeyLayoutData"))) f(CFDataGetBytePtr((CFDataRef)d), translate);
+    CFRelease(src);
+  }
+  // Keys are taken by their place, so W A S D lie under the same fingers on every keyboard. What is printed on them differs: the system is asked, and the
+  // keycaps on the screen say Z Q S D in Paris. Letters the game has no type for stay as they are.
+  static void labels() {
     static const uint8_t CODE[] = {0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6};
-    if (!current || !property || !translate) return;
-    const CFTypeRef src = layout ? nullptr : current();
-    if (src)
-      if (const CFTypeRef d = property(src, CFSTR("TISPropertyUnicodeKeyLayoutData"))) layout = CFDataGetBytePtr((CFDataRef)d);
-    for (int i = 0; i < 26; i++) {
-      uint32_t dead = 0;
+    char cap[27] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    bool latin = false;  // a Greek, Hebrew or Russian keyboard has the Latin letters printed as well
+    layout([&](const void *l, Translate translate) {
+      for (int i = 0; i < 26; i++) {
+        uint32_t dead = 0;
+        unsigned long n = 0;
+        UniChar c[4] = {};
+        if (!translate(l, CODE[i], 3, 0, 40, 1, &dead, 4, &n, c) && n == 1 && c[0] > 32 && c[0] < 127) {
+          cap[i] = (char)toupper(c[0]);
+          latin |= isalpha(c[0]) != 0;
+        }
+      }
+    });
+    for (int i = 0; i < 26; i++) ink.label[i] = latin ? cap[i] : (char)('A' + i);
+  }
+  // What a key writes on the player's keyboard, for the phone. The event's own characters will not do: the system puts an accent and the letter after it together
+  // only for a program that hands its keys to a text field. So the layout is asked, and the accent that waits for its letter stays in dead.
+  static void writes(id ev, int code, unsigned long mods, bool again) {
+    static uint32_t dead = 0;
+    const bool on = IFone::takingKeys();
+    if (!on) dead = 0;
+    if (!on || code == 102 || code == 104 || (again && dead)) return;  // two keys beside the space bar of a Japanese keyboard claim to be one; a held accent waits
+    const uint32_t board = (uint32_t)CGEventGetIntegerValueField(msg<CGEventRef>(ev, "CGEvent"), kCGKeyboardEventKeyboardType);  // for the keys beside 1 and Z
+    id t = msg<id>(ev, "characters");
+    layout([&](const void *l, Translate translate) {
+      UniChar c[8] = {};
       unsigned long n = 0;
-      UniChar c[4] = {};
-      ink.label[i] = (char)('A' + i);
-      if (layout && !translate(layout, CODE[i], 3, 0, 40, 1, &dead, 4, &n, c) && n == 1 && c[0] > 32 && c[0] < 127) ink.label[i] = (char)toupper(c[0]);
-    }
-    if (src) CFRelease(src);
+      const uint32_t m = (uint32_t)((mods >> 16 & 10) | (mods >> 14 & 20));  // SHIFT is 2 there, the lock 4, ALT 8, CTRL 16
+      if (!translate(l, (uint16_t)code, 0, m, board, 0, &dead, 8, &n, c)) t = msg<id>(cls("NSString"), "stringWithCharacters:length:", (const UniChar *)c, n);
+    });
+    t = msg<id>(t, "decomposedStringWithCanonicalMapping");  // the letter without its accent is what the phone has
+    for (unsigned long i = 0, n = msg<unsigned long>(t, "length"); i < n; i++) IFone::text(msg<unsigned short>(t, "characterAtIndex:", i), phoneKey(code), again);
   }
   // The picture in the Dock: a cab-yellow plate with the name on it.
   void icon() {
@@ -161257,7 +161325,9 @@ struct Window {
       const int c = msg<unsigned short>(ev, "keyCode");
       const bool again = msg<signed char>(ev, "isARepeat") || (c < SRC_SHIFT && held.on[c]);
       if (cmd && !again) return false;
+      if (!again) labels();  // the player may have switched to another keyboard since
       if (!again && c < SRC_SHIFT) held.set(c, true, in);
+      if (!cmd) writes(ev, c, mods, again);
       return true;
     }  // kept from the system, which would beep. A key that is held when CMD goes down is no shortcut
     if (ty == 11) {
@@ -161513,6 +161583,7 @@ struct Window {
       if (ready) picture();
       return;
     }
+    if (e.what == Do::LAYOUT) return plat::labels(ink.label);
     if (e.what == Do::RELEASE) {
       held.set(SRC_LEFT, false, in);
       held.set(SRC_RIGHT, false, in);
@@ -161535,6 +161606,9 @@ struct Window {
         // the repeat flag. Held still filters repeats by physical key.
         if (!e.down || !e.again || (e.code == 36 && held.on[76]) || (e.code == 76 && held.on[36]))
           held.set(e.code, e.down, in);
+        return;
+      case Do::TEXT:
+        if (IFone::takingKeys()) IFone::text((int)e.x, phoneKey(e.code), e.again);
         return;
       case Do::MODS:
         held.set(SRC_SHIFT, e.down, in);
@@ -161715,31 +161789,57 @@ struct Window {
 
   // Key positions keep movement and number shortcuts reachable on non-US layouts.
   // The text on the key is used for the hints, as on the Mac.
+  // The names of the keys tell the places. Not from XkbGetKeyboard(): Xwayland, the X server of every Wayland desktop, has no answer to that.
   void keyboard() {
     static const char *const rows[] = {"1234567890-=", "qwertyuiop[]", "asdfghjkl;'", "zxcvbnm,./"};
     static const int code[][12] = {{18,19,20,21,23,22,26,28,25,29,27,24}, {12,13,14,15,17,16,32,34,31,35,33,30},
                                    {0,1,2,3,5,4,38,40,37,41,39}, {6,7,8,9,11,45,46,43,47,44}};
-    for (int i = 0; i < 26; i++) ink.label[i] = (char)('A' + i);
+    char cap[27] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    bool latin = false;  // a Greek, Hebrew or Russian keyboard has the Latin letters printed as well
     std::fill_n(physical, 256, -1);
-    XkbDescPtr kb = XkbGetKeyboard(dpy, XkbAllComponentsMask, XkbUseCoreKbd);
+    static const std::pair<const char *, int> single[] = {{"TLDE", 50}, {"BKSL", 42}, {"SPCE", 49}};
+    static const int pc[] = {10, 24, 38, 52};  // where the rows begin on every PC, for a server without names
+    XkbDescPtr kb = XkbGetMap(dpy, 0, XkbUseCoreKbd);
+    const bool names = kb && XkbGetNames(dpy, XkbKeyNamesMask, kb) == Success && kb->names && kb->names->keys;
     XkbStateRec state{};
-    int group = kb && XkbGetState(dpy, XkbUseCoreKbd, &state) == Success ? state.group : 0;
+    int group = XkbGetState(dpy, XkbUseCoreKbd, &state) == Success ? state.group : 0;
     int first, last;
     XDisplayKeycodes(dpy, &first, &last);
+    // The caps are those of the layout in use, or else of the first one with Latin letters: a French keyboard with Arabic on it is still a French one.
+    auto has = [&](int g) {
+      int n = 0;
+      for (int k = first; k <= last; ++k) {
+        const KeySym s = XkbKeycodeToKeysym(dpy, (KeyCode)k, g, 0);
+        n += s >= XK_a && s <= XK_z;
+      }
+      return n > 12;
+    };
+    int shown = group;
+    for (int g = 0; g < 4 && !has(shown); g++) shown = g;
     for (int k = first; k <= last && k < 256; ++k) {
       KeySym sym = XkbKeycodeToKeysym(dpy, (KeyCode)k, group, 0);
       if (group && sym == NoSymbol) sym = XkbKeycodeToKeysym(dpy, (KeyCode)k, 0, 0);
-      if (kb && kb->names && kb->names->keys && k >= kb->min_key_code && k <= kb->max_key_code) {
+      int r = -1, i = 0;
+      if (names && k >= kb->min_key_code && k <= kb->max_key_code) {
         const char *n = kb->names->keys[k].name;
-        if (!memcmp(n, "TLDE", 4)) { physical[k] = 50; continue; }
-        if (!memcmp(n, "BKSL", 4)) { physical[k] = 42; continue; }
-        int r = 'E' - n[1], i = (n[2] - '0') * 10 + n[3] - '1';
-        if (n[0] == 'A' && r >= 0 && r < 4 && i >= 0 && i < (int)strlen(rows[r])) {
-          physical[k] = code[r][i];
-          const char letter = rows[r][i];
-          if (letter >= 'a' && letter <= 'z' && sym > 32 && sym < 127) ink.label[letter - 'a'] = (char)toupper((int)sym);
-          continue;
+        for (auto &q : single)
+          if (!memcmp(n, q.first, 4)) physical[k] = q.second;
+        if (physical[k] >= 0) continue;
+        if (n[0] == 'A') r = 'E' - n[1], i = (n[2] - '0') * 10 + n[3] - '1';
+      } else if (!names) {
+        if (k == 49 || k == 51) { physical[k] = k == 49 ? 50 : 42; continue; }
+        for (int q = 0; q < 4; q++)
+          if (k >= pc[q] && k < pc[q] + 12) r = q, i = k - pc[q];
+      }
+      if (r >= 0 && r < 4 && i >= 0 && i < (int)strlen(rows[r])) {
+        physical[k] = code[r][i];
+        const char letter = rows[r][i];
+        sym = XkbKeycodeToKeysym(dpy, (KeyCode)k, shown, 0);
+        if (letter >= 'a' && letter <= 'z' && sym > 32 && sym < 127) {
+          cap[letter - 'a'] = (char)toupper((int)sym);
+          latin |= isalpha((int)sym) != 0;
         }
+        continue;
       }
       switch (sym) {
         case XK_F2: physical[k] = 120; break;
@@ -161760,12 +161860,44 @@ struct Window {
         case XK_Shift_R: physical[k] = SRC_RSHIFT; break;
         case XK_Control_L: physical[k] = SRC_CTRL; break;
         case XK_Control_R: physical[k] = SRC_RCTRL; break;
-        default:  // X servers without XKB names
-          for (int r = 0; r < 4 && sym > 0 && sym < 128; r++)
-            if (const char *p = strchr(rows[r], (int)sym)) physical[k] = code[r][p - rows[r]];
       }
     }
     if (kb) XkbFreeKeyboard(kb, XkbAllComponentsMask, True);
+    for (int i = 0; i < 26; i++) ink.label[i] = latin ? cap[i] : (char)('A' + i);
+  }
+  // What a press writes, in Unicode, with a 0 behind it. The X server knows the player's layout, Shift, AltGr and Caps Lock, but tells of an accent and of its letter one
+  // after the other: the accent waits here. The letter goes without it, and what takes none, like the t in "don't", comes behind the sign.
+  KeySym accent = 0;
+  const int *writes(XKeyEvent &e) {
+    static int out[3];
+    auto sign = [](KeySym a) {
+      return a == XK_dead_grave ? '`' : a == XK_dead_acute ? '\'' : a == XK_dead_circumflex ? '^' : a == XK_dead_tilde ? '~' : a == XK_dead_diaeresis ? '"' : 0;
+    };
+    static const int SIGN[][2] = {{0xaa9, 0x2014}, {0xaaa, 0x2013}, {0xad0, '\''}, {0xad1, '\''}, {0xad2, '"'}, {0xad3, '"'}, {0xafe, '"'}, {XK_KP_Equal, '='},
+                                  {0x1a2, 0},      {0x1b2, 0},      {0x1b7, 0},    {0x1bd, 0},    {0x1ff, 0}};  // the last ones are accents on their own
+    KeySym s = NoSymbol;
+    XLookupString(&e, nullptr, 0, &s, nullptr);
+    out[0] = out[1] = 0;
+    if (IsModifierKey(s) || (e.state & ControlMask)) return out;
+    if (s >= XK_dead_grave && s <= 0xfe93) {
+      const bool twice = s == accent;
+      if (twice) out[0] = sign(s);
+      accent = twice ? 0 : s;
+      return out;
+    }
+    int u = s < 0x100 ? s : (s >> 24) == 1 ? s & 0xffffff : s >= 0xffaa && s <= 0xffb9 ? s - 0xff80 : 0;  // the last ones are the keypad
+    if ((s >= 0x100 && s < 0x400) || (s >= 0x13bc && s < 0x13bf)) u = *XKeysymToString(s);  // "lstroke" is an l
+    if ((s >= 0x400 && s < 0x800) || (s >= 0xc00 && s < 0xf00)) u = 0x400;  // some letter of another alphabet
+    for (auto &q : SIGN)
+      if (q[0] == (int)s) u = q[1];
+    if (!u) return out;
+    const int a = sign(accent);
+    accent = 0;
+    const bool joins = u >= 0x180 || !!strchr(a == '~' ? "aeiouynAEIOUYN" : a == '\'' ? "aeiouycAEIOUYC" : "aeiouyAEIOUY", u);
+    if (a && u == ' ') u = a;
+    else if (a && !joins) out[0] = a;
+    out[out[0] ? 1 : 0] = u;
+    return out;
   }
   // The middle of what the screen shows of the window, which begins at (x, y) on it: a pointer can go no further than the screen.
   void middle(int x, int y) {
@@ -162042,6 +162174,20 @@ struct Window {
     else xkbBase = -1;
     keyboard();
   }
+  // Lets go of what the X server does not see pressed any more. A desktop can take the keys for a moment without a word to the window (GNOME's overview, a layout
+  // switch, the volume keys), and then nobody tells it that a key has come up.
+  double askedT = 0;
+  void letGo() {
+    askedT = now();
+    if (std::none_of(held.on, held.on + SRC_LEFT, [](bool b) { return b; })) return;
+    char keys[32];
+    bool down[SRC_LEFT] = {};
+    XQueryKeymap(dpy, keys);
+    for (int k = 0; k < 256; k++)
+      if (keys[k / 8] >> k % 8 & 1 && physical[k] >= 0) down[physical[k]] = true;
+    for (int c = 0; c < SRC_LEFT; c++)
+      if (held.on[c] && !down[c]) held.set(c, false, game.in);
+  }
   void pump() {
     while (XPending(dpy) > 0) {
       XEvent ev;
@@ -162070,8 +162216,8 @@ struct Window {
       if (ev.type == MappingNotify) {
         XRefreshKeyboardMapping(&ev.xmapping);
         if (ev.xmapping.request != MappingPointer) {
-          held.none(game.in);
           keyboard();
+          letGo();
         }
         continue;
       }
@@ -162115,7 +162261,11 @@ struct Window {
           continue;
         }
         int c = ev.xkey.keycode < 256 ? physical[ev.xkey.keycode] : -1;
+        const bool again = c >= 0 && held.on[c];
         if (c >= 0) held.set(c, down, in);
+        if (!IFone::takingKeys()) accent = 0;
+        else if (down)
+          for (const int *w = writes(ev.xkey); *w; w++) IFone::text(*w, phoneKey(c), again);
         continue;
       }
       if (ev.type == MotionNotify) {
@@ -162179,6 +162329,7 @@ struct Window {
         }
       }
     }
+    if (now() - askedT > .1) letGo();
     // Back to the middle only now and then: each time the pointer loses the fraction of a pixel that a slow hand has just added. When it rests as well:
     // next to a smaller screen there may be an edge close to the middle, and a hand that pulls against it moves nothing.
     const int off = std::max(abs(lastMx - midX), abs(lastMy - midY));
@@ -162452,16 +162603,27 @@ static LRESULT CALLBACK proc(HWND w, UINT m, WPARAM a, LPARAM b) {
         return 0;
       }
       if (a == VK_SHIFT || a == VK_CONTROL) {
-        send(Do::MODS, 0, GetKeyState(VK_SHIFT) < 0, GetKeyState(VK_CONTROL) < 0);
+        // CTRL fires. AltGr, the right ALT of most keyboards, brings a left CTRL along that nobody has pressed, right ahead of itself.
+        MSG n;
+        const bool altGr = GetKeyState(VK_RMENU) < 0 || (a == VK_CONTROL && down && PeekMessageW(&n, w, WM_KEYFIRST, WM_KEYLAST, PM_NOREMOVE) &&
+                                                         n.wParam == VK_MENU && (n.lParam & (1 << 24)));
+        send(Do::MODS, 0, GetKeyState(VK_SHIFT) < 0, GetKeyState(VK_CONTROL) < 0 && !altGr);
         return 0;
       }
-      const int k = macKey((b >> 16) & 0xff, b & (1 << 24));
+      if (a == VK_PACKET) return 0;  // a character without a key, from a touch keyboard or a remote desktop: it comes as WM_CHAR
+      // A tool that presses keys, such as one that puts a game pad on them, may leave the scan code out: then the place is that of the key it names.
+      const int scan = (b >> 16) & 0xff, k = macKey(scan || a >= VK_BROWSER_BACK ? scan : (int)MapVirtualKeyW((UINT)a, MAPVK_VK_TO_VSC), b & (1 << 24));
       if (k >= 0) send(Do::KEY, k, down, again);
       return m == WM_SYSKEYUP || m == WM_SYSKEYDOWN ? DefWindowProcW(w, m, a, b) : 0;
     }
-    case WM_CHAR:
+    case WM_CHAR:  // what the keys write: Windows has seen to Shift, AltGr, Caps Lock, accents and the keypad
+      send(Do::TEXT, macKey((b >> 16) & 0xff, b & (1 << 24)), true, b & (1 << 30), (float)a);
+      return 0;
     case WM_SYSCHAR:
       return 0;  // else Windows beeps
+    case WM_INPUTLANGCHANGE:
+      send(Do::LAYOUT);
+      break;
     case WM_SYSCOMMAND:
       if ((a & 0xfff0) == SC_KEYMENU) return 0;  // ALT is no way into a menu that does not exist
       break;
@@ -162623,6 +162785,9 @@ void open(const char *title, void (*fn)(const Event &)) {
   win = CreateWindowExW(0, c.lpszClassName, utf16(title).c_str(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, s.left + ((int)sw - w) / 2, s.top + ((int)sh - t) / 2, w, t, nullptr,
                         nullptr, me, nullptr);
   if (!win) fail("The window could not be opened.");
+  // The game takes keys and not words: an input method for Chinese, Japanese or Korean would lay a window of its own over the street at W A S D.
+  if (const HMODULE m = LoadLibraryW(L"imm32.dll"))
+    if (const auto off = (void *(WINAPI *)(HWND, void *))(void *)GetProcAddress(m, "ImmAssociateContext")) off(win, nullptr);
   openGL();
   const RAWINPUTDEVICE mouse = {1, 2, 0, win};
   if (!RegisterRawInputDevices(&mouse, 1, sizeof mouse)) fail("Could not register the mouse for relative input.");
