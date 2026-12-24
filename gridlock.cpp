@@ -156,6 +156,8 @@
   X(glClear, PFNGLCLEARPROC) \
   X(glClearBufferfv, PFNGLCLEARBUFFERFVPROC) \
   X(glClearColor, PFNGLCLEARCOLORPROC) \
+  X(glClearDepth, PFNGLCLEARDEPTHPROC) \
+  X(glClientWaitSync, PFNGLCLIENTWAITSYNCPROC) \
   X(glColorMaski, PFNGLCOLORMASKIPROC) \
   X(glCompileShader, PFNGLCOMPILESHADERPROC) \
   X(glCreateProgram, PFNGLCREATEPROGRAMPROC) \
@@ -166,6 +168,7 @@
   X(glDeleteProgram, PFNGLDELETEPROGRAMPROC) \
   X(glDeleteRenderbuffers, PFNGLDELETERENDERBUFFERSPROC) \
   X(glDeleteShader, PFNGLDELETESHADERPROC) \
+  X(glDeleteSync, PFNGLDELETESYNCPROC) \
   X(glDeleteTextures, PFNGLDELETETEXTURESPROC) \
   X(glDeleteVertexArrays, PFNGLDELETEVERTEXARRAYSPROC) \
   X(glDepthFunc, PFNGLDEPTHFUNCPROC) \
@@ -181,6 +184,7 @@
   X(glEnable, PFNGLENABLEPROC) \
   X(glEnableVertexAttribArray, PFNGLENABLEVERTEXATTRIBARRAYPROC) \
   X(glEndQuery, PFNGLENDQUERYPROC) \
+  X(glFenceSync, PFNGLFENCESYNCPROC) \
   X(glFinish, PFNGLFINISHPROC) \
   X(glFlush, PFNGLFLUSHPROC) \
   X(glFramebufferRenderbuffer, PFNGLFRAMEBUFFERRENDERBUFFERPROC) \
@@ -208,7 +212,11 @@
   X(glGetUniformBlockIndex, PFNGLGETUNIFORMBLOCKINDEXPROC) \
   X(glGetUniformLocation, PFNGLGETUNIFORMLOCATIONPROC) \
   X(glLinkProgram, PFNGLLINKPROGRAMPROC) \
+  X(glMapBufferRange, PFNGLMAPBUFFERRANGEPROC) \
   X(glMultiDrawArrays, PFNGLMULTIDRAWARRAYSPROC) \
+  X(glMultiDrawElements, PFNGLMULTIDRAWELEMENTSPROC) \
+  X(glMultiDrawElementsBaseVertex, PFNGLMULTIDRAWELEMENTSBASEVERTEXPROC) \
+  X(glCopyBufferSubData, PFNGLCOPYBUFFERSUBDATAPROC) \
   X(glPixelStorei, PFNGLPIXELSTOREIPROC) \
   X(glPolygonOffset, PFNGLPOLYGONOFFSETPROC) \
   X(glReadBuffer, PFNGLREADBUFFERPROC) \
@@ -227,11 +235,13 @@
   X(glTexParameteri, PFNGLTEXPARAMETERIPROC) \
   X(glTexSubImage2D, PFNGLTEXSUBIMAGE2DPROC) \
   X(glTexSubImage3D, PFNGLTEXSUBIMAGE3DPROC) \
+  X(glUnmapBuffer, PFNGLUNMAPBUFFERPROC) \
   X(glUniform1f, PFNGLUNIFORM1FPROC) \
   X(glUniform1i, PFNGLUNIFORM1IPROC) \
   X(glUniform2f, PFNGLUNIFORM2FPROC) \
   X(glUniform3f, PFNGLUNIFORM3FPROC) \
   X(glUniform4fv, PFNGLUNIFORM4FVPROC) \
+  X(glUniform4iv, PFNGLUNIFORM4IVPROC) \
   X(glUniformBlockBinding, PFNGLUNIFORMBLOCKBINDINGPROC) \
   X(glUniformMatrix4fv, PFNGLUNIFORMMATRIX4FVPROC) \
   X(glUseProgram, PFNGLUSEPROGRAMPROC) \
@@ -243,6 +253,9 @@
 #define X(name, type) extern type name;
 PLAT_GL(X)
 #undef X
+namespace plat {
+static void *glProc(const char *name);  // for those that not every driver has
+}
 
 // ---- Core Graphics / Core Text, as much of them as the game uses ---------------
 typedef double CGFloat;
@@ -384,6 +397,7 @@ bool pointer(int &x, int &y);  // where it is; false when outside the picture
 void labels(char *out);  // what is printed on the keys that are A to Z on an American keyboard
 
 double now();
+bool beat(double &t, double &hz);
 void nap(double seconds);
 
 static std::wstring utf16(const char *s);
@@ -404,7 +418,7 @@ void soundStop(void *);
 
 #include <algorithm>
 #include <array>
-#if defined(__SSE2__) && !defined(__FMA__)
+#if defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 #include <atomic>
@@ -1580,11 +1594,92 @@ struct MB {  // mesh builder: writes into a Mesh through a transform
   }
 };
 
+// The helpers of the picture: one crew for everything that can be split. Pieces are taken in the order they came in, each writes only into places of its own, and whoever waits
+// for them takes part instead of sleeping. On machines with few cores there are no helpers and the main thread does it all in wait().
+struct Team {
+  struct Job {
+    void (*run)(void *who, int k);
+    void *who;
+    int k, *left;
+  };
+  static const unsigned ROOM = 1024;
+  std::mutex guard;
+  std::condition_variable news, over;
+  std::vector<std::thread> crew;
+  Job ring[ROOM];
+  unsigned in = 0, out = 0;
+  int idle = 0, waiting = 0;
+  bool hired = false, stop = false, called = false;  // called: one of the idle is on his way. He calls the next if there is more to do, so that the sender need not
+  static int hands() {  // how many helpers this machine can spare
+    const unsigned cores = std::thread::hardware_concurrency();
+    return cores >= 12 ? 5 : cores >= 8 ? 4 : cores >= 6 ? 3 : cores >= 4 ? 2 : 0;
+  }
+  void hire() {
+    hired = true;
+    for (int i = 0, n = hands(); i < n; i++) try {
+      crew.emplace_back([this] {
+        std::unique_lock<std::mutex> l(guard);
+        while (!stop)
+          if (!one(l)) {
+            idle++;
+            news.wait(l);
+            idle--;
+            called = false;
+          }
+      });
+    } catch (const std::system_error &) {
+      break;  // whoever waits does the work of those who did not come
+    }
+  }
+  bool one(std::unique_lock<std::mutex> &l) {
+    if (in == out) return false;
+    const Job j = ring[out++ % ROOM];
+    const bool more = in != out && idle > 0 && !called;
+    called |= more;
+    l.unlock();
+    if (more) news.notify_one();
+    j.run(j.who, j.k);
+    l.lock();
+    if (--*j.left == 0 && waiting) over.notify_all();
+    return true;
+  }
+  // left counts what has been sent and is not done yet. It belongs to the sender, and only the team touches it. urgent: before everything else that waits.
+  void send(void (*run)(void *, int), void *who, int k, int &left, bool urgent = false) {
+    std::unique_lock<std::mutex> l(guard);
+    if (!hired) hire();
+    ++left;
+    if (in - out == ROOM) one(l);
+    ring[(urgent ? --out : in++) % ROOM] = {run, who, k, &left};
+    const bool wake = idle > 0 && !called, tell = waiting > 0;
+    called |= wake;
+    l.unlock();
+    if (wake) news.notify_one();
+    if (tell) over.notify_all();
+  }
+  void wait(int &left) {
+    std::unique_lock<std::mutex> l(guard);
+    while (left > 0)
+      if (!one(l)) {
+        waiting++;
+        over.wait(l, [&] { return left <= 0 || in != out; });
+        waiting--;
+      }
+  }
+  ~Team() {
+    {
+      std::lock_guard<std::mutex> l(guard);
+      stop = true;
+    }
+    news.notify_all();
+    for (auto &t : crew) t.join();
+  }
+};
+static Team gTeam;
 // ---- scene shaders: sky, haze, reflections, lamps and every procedural material ----
 
 // Shared by every stage that needs light, sky or weather. The Frame block is filled once per frame by Renderer::environment().
 static const char *GLSL_COMMON = R"GLSL(
-layout(std140) uniform Frame{ mat4 uSh[4]; vec4 uPal[18],uPud[16],uRip[8]; vec4 uSunT,uSunC,uSky,uMoon,uEnvA,uEnvB,uGridP,uFog,uRainP; mat4 uRainM; vec4 uProbe[3]; };
+layout(std140) uniform Frame{ mat4 uSh[4]; vec4 uPal[18],uPud[16],uRip[8]; vec4 uSunT,uSunC,uSky,uMoon,uEnvA,uEnvB,uGridP,uFog,uRainP; mat4 uRainM; vec4 uProbe[3]; mat4 uLampM[6]; vec4 uLampK[6]; };
 #define uSun uSunT.xyz
 #define uTime uSunT.w
 #define uSunCol uSunC.rgb
@@ -1599,6 +1694,13 @@ layout(std140) uniform Frame{ mat4 uSh[4]; vec4 uPal[18],uPud[16],uRip[8]; vec4 
 #define uNPud int(uEnvB.w)
 #define uIndoor uProbe[0].w
 uniform vec3 uCam; uniform vec2 uRes; uniform sampler2D uNoise,uLDat; uniform usampler2D uLIdx;
+// The table of lamps, four rows each: place and 1 / reach^2, colour and cone, direction and whether it is a headlight, half a tube.
+#ifdef LAMPROWS
+layout(std140) uniform Lamps{ vec4 uLRow[1920]; };
+vec4 lampRow(int k,int i){ return uLRow[i*4+k]; }
+#else
+vec4 lampRow(int k,int i){ return texelFetch(uLDat,ivec2(k,i),0); }
+#endif
 const float PI=3.14159265;
 float h11(float p){p=fract(p*.1031);p*=p+33.33;p*=p+p;return fract(p);}
 float h21(vec2 p){vec3 q=fract(vec3(p.xyx)*.1031);q+=dot(q,q.yzx+33.33);return fract((q.x+q.y)*q.z);}
@@ -1643,36 +1745,45 @@ vec3 fogged(vec3 c,vec3 p){ return mix(c,hazeCol(p-uCam),min(hazeAmt(p),.97)); }
 // ---- how a rough surface throws light back: GGX with the height-correlated shadowing of Smith ----
 float ggxV(float nl,float nv,float a2){ return .5/max(nl*sqrt(nv*nv*(1.-a2)+a2)+nv*sqrt(nl*nl*(1.-a2)+a2),1e-4); }
 vec3 gF0=vec3(.04);                                // what the surface at hand mirrors at right angles, for lamps()
+#ifdef P_BASE
+float gCoat=0.; vec3 gShine=vec3(0.);              // cars: whether there is clear coat over the paint, and how the lamps shine in it
+#endif
 float gFilm=0.;                                   // how wet the ground at hand is: there lamps leave narrow streaks that fade to the sides, not a white field cut off at the top
 #ifdef LAMPSHADE
 uniform sampler2DArrayShadow uLampSh;
-// How much of lamp i reaches p. s: its layer + 1, and in the fraction how much the shadow counts. Its matrix lies in its row of the light table.
-float lampShade(int i,float s,vec3 p,vec3 n){
-  mat4 M=mat4(texelFetch(uLDat,ivec2(4,i),0),texelFetch(uLDat,ivec2(5,i),0),texelFetch(uLDat,ivec2(6,i),0),texelFetch(uLDat,ivec2(7,i),0)); vec4 h=M*vec4(p,1.); if(h.w<.05) return 1.;
-  float px=1./float(textureSize(uLampSh,0).x),tx=2.*px*h.w/length(vec3(M[0].x,M[1].x,M[2].x)); h=M*vec4(p+n*(tx*1.5+.006),1.); vec3 t=h.xyz/h.w*.5+.5; vec2 e=abs(t.xy-.5); float m=max(e.x,e.y); if(m>.497||t.z>=1.) return 1.;
-  float an=ign(gl_FragCoord.xy,uProbe[1].w)*6.2832,r=0.,w=px*clamp(.030/max(tx,.004),1.1,3.2),l=floor(s)-1.,far_=0.,ref=t.z-.00012; int N=6;
-  if(length(vec3(M[0].x,M[1].x,M[2].x))<1.){      // a tube or a globe, not a narrow beam: what hangs close under it throws an edge half a metre wide, what stands on the floor a crisp one
-    vec3 z=vec3(M[0].z,M[1].z,M[2].z),d=vec3(M[0].w,M[1].w,M[2].w); float a=dot(z,d),b=M[3].z-a*M[3].w,half_=.5+.5*(a+b/(h.w*.64)); for(int k=0;k<3;k++){ float g=an+float(k)*2.0944; far_+=(1.-texture(uLampSh,vec4(t.xy+vec2(cos(g),sin(g))*(k<1?.005:.015),l,half_)))/3.; }
-    if(far_>0.){ N=7; w=mix(w,.021,far_); ref=min(ref,.5+.5*(a+b/(h.w*(1.-.09*far_)))); } }
-  for(int k=0;k<N;k++){ float g=an+float(k)*2.39996; r+=texture(uLampSh,vec4(t.xy+vec2(cos(g),sin(g))*(sqrt((float(k)+.5)/float(N))*w),l,ref)); }
-  return mix(1.,r/float(N),min(fract(s)*1.02,1.)*smoothstep(.497,.44,m)); }
+// How much of the lamp in layer l of the shadow maps reaches p. uLampK: how wide a texel is a metre from the lamp, how much the shadow counts, and for a tube or a globe the two numbers that turn a distance into a depth.
+float lampShade(int l,vec3 p,vec3 n){
+  mat4 M=uLampM[l]; vec4 q=uLampK[l],h=M*vec4(p,1.); if(h.w<.05) return 1.;
+  float px=1./float(textureSize(uLampSh,0).x),tx=2.*px*h.w*q.x; h=M*vec4(p+n*(tx*1.5+.006),1.); vec3 t=h.xyz/h.w*.5+.5; vec2 e=abs(t.xy-.5); float m=max(e.x,e.y); if(m>.497||t.z>=1.) return 1.;
+  float an=ign(gl_FragCoord.xy,uProbe[1].w)*6.2832,r=0.,w=px*clamp(.030/max(tx,.004),1.1,3.2),z=float(l),far_=0.,ref=t.z-.00012; int N=6; mat2 R=mat2(cos(an),sin(an),-sin(an),cos(an));
+  const vec2 K[7]=vec2[7](vec2(.707,.0),vec2(-.903,.827),vec2(.138,-1.575),vec2(1.138,1.485),vec2(-2.089,-.369),vec2(1.979,-1.259),vec2(-.662,2.462)),Z[3]=vec2[3](vec2(.005,.0),vec2(-.0075,.01299),vec2(-.0075,-.01299));
+  if(q.x>1.){      // a tube or a globe, not a narrow beam: what hangs close under it throws an edge half a metre wide, what stands on the floor a crisp one
+    float half_=.5+.5*(q.z+q.w/(h.w*.64)); for(int k=0;k<3;k++) far_+=(1.-texture(uLampSh,vec4(t.xy+R*Z[k],z,half_)))/3.;
+    if(far_>0.){ N=7; w=mix(w,.021,far_); ref=min(ref,.5+.5*(q.z+q.w/(h.w*(1.-.09*far_)))); } }
+  R*=w*inversesqrt(float(N)); for(int k=1;k<4;k++) r+=texture(uLampSh,vec4(t.xy+R*K[N-k],z,ref));      // three on the rim agree nearly everywhere; the others are for the edges
+  if(r>0.&&r<3.){ for(int k=N-4;k>=0;k--) r+=texture(uLampSh,vec4(t.xy+R*K[k],z,ref)); r/=float(N); } else r/=3.;
+  return mix(1.,r,q.y*smoothstep(.497,.44,m)); }
 #endif
 // ---- lamps, headlights, sirens, neon. Each cell of a map-aligned grid lists the lights that reach it, strongest first ----
 void lamps(vec3 p,vec3 n,vec3 v,float rough,float wrap,inout vec3 dif,inout vec3 spe){
-  if(uGridP.w<.5) return; ivec2 c=ivec2(floor((p.xz-uGridP.xy)*uGridP.z)); if(min(c.x,c.y)<0||max(c.x,c.y)>=96) return; float a=max(rough*rough,.02),a2=a*a,fv=dot(n,v),nv=clamp(abs(fv),.03,1.),seen=smoothstep(-.20,.06,fv),f9=min(1.,.06+1.5*(1.-rough)); bool low=uIndoor>.5; vec3 R=reflect(-v,n);      // seen: a fold that leans away from the eye shows it no glint. f9: how much a surface mirrors at a grazing look; wool never becomes a mirror
-  for(int k=0;k<24;k++){ uint q=texelFetch(uLIdx,ivec2(c.x*6+(k>>2),c.y),0)[k&3]; if(q==0u) return; int i=int(q)-1;
-    vec4 A=texelFetch(uLDat,ivec2(0,i),0),T=texelFetch(uLDat,ivec2(3,i),0); vec3 L=A.xyz-p,S=L; float tt=dot(T.xyz,T.xyz);
-    if(tt>0.){ L+=T.xyz*clamp(-dot(L,T.xyz)/tt,-1.,1.); float rt=dot(R,T.xyz); S+=T.xyz*clamp((dot(R,S)*rt-dot(S,T.xyz))/max(tt-rt*rt,1e-4),-1.,1.); }      // a tube lights from its nearest point and shines from the one that comes closest to the mirrored ray
-    float d2=dot(L,L),w=1.-d2*A.w; if(w<=0.) continue; vec4 B=texelFetch(uLDat,ivec2(1,i),0); L*=inversesqrt(d2+1e-4);
+  if(uGridP.w<.5) return; ivec2 c=ivec2(floor((p.xz-uGridP.xy)*uGridP.z)); if(min(c.x,c.y)<0||max(c.x,c.y)>=96) return; uvec4 four=texelFetch(uLIdx,ivec2(c.x*6,c.y),0); if(four.x==0u||p.y>float(four.x)*.03125-1024.) return;      // the first number of a cell says how high its lights reach
+  float a=max(rough*rough,.02),a2=a*a,fv=dot(n,v),nv=clamp(abs(fv),.03,1.),seen=smoothstep(-.20,.06,fv),f9=min(1.,.06+1.5*(1.-rough)); bool low=uIndoor>.5; vec3 R=reflect(-v,n);      // seen: a fold that leans away from the eye shows it no glint. f9: how much a surface mirrors at a grazing look; wool never becomes a mirror
+  for(int k=1;k<24;k++){ four=four.yzwx; if((k&3)==0) four=texelFetch(uLIdx,ivec2(c.x*6+(k>>2),c.y),0); uint q=four.x; if(q==0u) return; int i=int(q&1023u)-1;      // bits 10 to 12: 1 + its layer in the shadow maps, 13: a beam that does not point straight down, 15: a tube, whose half is less than .08 of its reach
+    vec4 A=lampRow(0,i); vec3 L=A.xyz-p,S=L,T=S; float tt=0.; if(q>32767u){ if(dot(L,L)*A.w>1.17) continue; T=lampRow(3,i).xyz; tt=dot(T,T); }
+    if(tt>0.){ L+=T*clamp(-dot(L,T)/tt,-1.,1.); float rt=dot(R,T); S+=T*clamp((dot(R,S)*rt-dot(S,T))/max(tt-rt*rt,1e-4),-1.,1.); }      // a tube lights from its nearest point and shines from the one that comes closest to the mirrored ray
+    float d2=dot(L,L),w=1.-d2*A.w; if(w<=0.) continue; L*=inversesqrt(d2+1e-4); float nl=dot(n,L); if(nl<=-wrap&&(tt<=0.||dot(n,S)<=0.)) continue; vec4 B=lampRow(1,i);      // out of reach or behind the surface: nothing more to read
     float at=low?w*w*1.5/(1.+d2*A.w*18.):w*w/(1.+d2*A.w*7.),gz=low?0.:.22,hi=low?mix(6.,1.,smoothstep(.08,.40,A.w)):6.;      // below ground the light falls with the square of the distance; up in the streets it reaches further than that. A small light held close makes no glint, or wool would sparkle
-    if(B.w>0.){ vec4 D=texelFetch(uLDat,ivec2(2,i),0); float c=clamp((-dot(L,D.xyz)-B.w)/(1.-B.w),0.,1.); at*=D.w>.5?c*c*(1.8-.8*c)*mix(1.,.16,smoothstep(-.015,.07,-L.y)):low?smoothstep(0.,.88,c)*(.27+.66*c*c)*(.16+.84*d2/(d2+22.))*smoothstep(.2,.9,d2)*(A.w<.0004?1.-.5*max(n.y,0.):1.):smoothstep(0.,.45,c); if(D.w>.5){ gz=.12; hi=1.8; at*=min(1.,.2+d2*.02)*mix(.36,1.,abs(n.y)); } } if(at<.002) continue;      // a headlight is brightest in its middle, fades out sideways and is cut off above the lamp, so that it lights the road and not the faces
-    float nl=dot(n,L);
+    if(B.w>0.){ vec4 D=vec4(0.,-1.,0.,0.); if((q&8192u)!=0u) D=lampRow(2,i); float c=clamp((-dot(L,D.xyz)-B.w)/(1.-B.w),0.,1.); at*=D.w>.5?c*c*(1.8-.8*c)*mix(1.,.16,smoothstep(-.015,.07,-L.y)):low?smoothstep(0.,.88,c)*(.27+.66*c*c)*(.16+.84*d2/(d2+22.))*smoothstep(.2,.9,d2)*(A.w<.0004?1.-.5*max(n.y,0.):1.):smoothstep(0.,.45,c); if(D.w>.5){ gz=.12; hi=1.8; at*=min(1.,.2+d2*.02)*mix(.36,1.,abs(n.y)); } } if(at<.002) continue;      // a headlight is brightest in its middle, fades out sideways and is cut off above the lamp, so that it lights the road and not the faces
 #ifdef LAMPSHADE
-    if(T.w>=1.&&nl>-wrap&&at*lum(B.rgb)>.012){ at*=lampShade(i,T.w,p,nl>0.?n:-n); if(at<.002) continue; }
+    int z=int(q>>10u)&7; if(z>0&&nl>-wrap&&at*lum(B.rgb)>.012){ at*=lampShade(z-1,p,nl>0.?n:-n); if(at<.002) continue; }
 #endif
     if(B.w>0.) nl=mix(nl,1.,gz*step(0.,nl)); dif+=B.rgb*(at*max((nl+wrap)/(1.+wrap),0.));
     if(tt>0.){ L=normalize(S); nl=dot(n,L); }
-    if(nl>0.){ vec3 H=normalize(L+v); float nh=clamp(dot(n,H),0.,1.),dd=nh*nh*(a2-1.)+1.,f=1.-clamp(dot(v,H),0.,1.); f=f*f*f*f*f; float x=a2/(dd*dd)*ggxV(nl,nv,a2); spe+=B.rgb*(gF0*(1.-f)+max(gF0,vec3(f9))*f)*(at*nl*seen*mix(min(x,hi),x*hi/(x+hi*26.),gFilm)); } }
+    if(nl>0.){ vec3 H=normalize(L+v); float nh=clamp(dot(n,H),0.,1.),dd=nh*nh*(a2-1.)+1.,f=1.-clamp(dot(v,H),0.,1.); f=f*f*f*f*f; float x=a2/(dd*dd)*ggxV(nl,nv,a2); spe+=B.rgb*(gF0*(1.-f)+max(gF0,vec3(f9))*f)*(at*nl*seen*mix(min(x,hi),x*hi/(x+hi*26.),gFilm));
+#ifdef P_BASE
+      if(gCoat>0.){ dd=nh*nh*(4e-4-1.)+1.; x=4e-4/(dd*dd)*ggxV(nl,nv,4e-4); gShine+=B.rgb*((.04+.96*f)*at*nl*seen*min(x,hi)); }
+#endif
+    } }
 }
 // The city's street lamps beyond the reach of real lights: pools along the kerbs, seen from afar as strings of orange. x: strength at p
 float lampGlow(vec3 p){ float d=length(p.xz-uCam.xz),f=smoothstep(120.,175.,d); if(f<=0.||uNight<=.01) return 0.; vec2 q=p.xz; float in_=step(-478.,q.x)*step(q.x,1908.),lo=in_>0.?p.y:q.x<-1370.?p.y-40.:p.y-2.; f*=mix(.14,1.,in_); float r=(.55+.45*cos(q.x*.2417))*(.55+.45*cos(q.y*.2417)); return f*uNight*exp(-max(lo-1.,0.)*.13)*mix(.45,.35+r,exp(-d*.0018)); }
@@ -1694,6 +1805,7 @@ static const char *VS_SCENE = R"GLSL(
 layout(location=0) in vec3 aP; layout(location=1) in vec4 aN; layout(location=2) in vec2 aUV; layout(location=3) in vec4 aC; layout(location=4) in vec4 aM;
 layout(location=5) in vec4 aI0; layout(location=6) in vec4 aI1; layout(location=7) in vec4 aI2; layout(location=8) in vec4 aTint; layout(location=9) in float aDef;
 uniform mat4 uVP; uniform sampler2D uDef; uniform float uGust;
+invariant gl_Position;      // the main view lays down the depth first: both programs have to agree to the last bit
 #if defined(COLOUR)&&!defined(LOW)
 // The same place a picture ago: the instance's rows then, and for the mesh that is built anew each time how far each vertex has come, in units of 4 m.
 layout(location=10) in vec4 aJ0; layout(location=11) in vec4 aJ1; layout(location=12) in vec4 aJ2; layout(location=13) in vec4 aWas; uniform mat4 uVPw; uniform float uGustW; out vec3 vWas;
@@ -1836,15 +1948,23 @@ float lockOf(float x,float v,float s){ x+=.05*sin(v*5.+s*2.); return clamp(.5+(h
 #endif
 vec4 out_(vec3 c,float a){ return vec4(fogged(c.r+c.g+c.b<1e6?min(c,vec3(48.)):vec3(0.),vP),a); }      // what leaves the shader: neither a glint near infinity nor a sliver of a triangle with no direction may get into the smaller copies of the picture. Asked before min(), which on some cards makes 48 of what is no number
 float ns(vec2 p){return texture(uNoise,p).r;}
+// The same for broad patches, k texture sizes a metre: one plain look-up at the size of the pixel instead of up to eight along its slant, which fine grain needs and clouds do not. May stand in a branch.
+float gSize=0.;                                    // log2 of the pixel's footprint in 1/512 m
+float nb(vec2 p,float k){ return textureLod(uNoise,p,gSize+k).r; }
 
 float shadowTap(vec3 t,float c,mat2 R){
   const vec2 K[8]=vec2[8](vec2(-.32,-.94),vec2(.52,-.68),vec2(.96,-.1),vec2(.46,.52),vec2(-.15,.95),vec2(-.72,.45),vec2(-.85,-.32),vec2(.08,-.12));
-  float r=0.; float px=1./float(textureSize(uShadow,0).x); for(int i=0;i<8;i++) r+=texture(uShadow,vec4(t.xy+R*K[i]*px,c,t.z)); return r/8.;
+#ifdef LOW
+  return texture(uShadow,vec4(t.xy,c,t.z));
+#endif
+  float r=0.; R*=1./float(textureSize(uShadow,0).x); for(int i=0;i<8;i+=2) r+=texture(uShadow,vec4(t.xy+R*K[i],c,t.z)); if(r<=0.||r>=4.) return r*.25;      // four all round agree nearly everywhere; the others are for the edges
+  for(int i=1;i<8;i+=2) r+=texture(uShadow,vec4(t.xy+R*K[i],c,t.z)); return r/8.;
 }
 float shadowAt(vec3 p,vec3 n){                     // four cascades, each fading into the next near its edge
+  if(uSunCol.g<=.002) return 0.;
   float an=ign(gl_FragCoord.xy,uProbe[1].w)*6.2832,r=1.,k=1.; mat2 R=mat2(cos(an),sin(an),-sin(an),cos(an));
-  for(int c=0;c<4;c++){
-    vec3 q=p+n*(c==0?.025:c==1?.06:c==2?.20:.80),t=(uSh[c]*vec4(q,1.)).xyz*.5+.5; vec2 e=abs(t.xy-.5); float m=max(e.x,e.y); if(m>.49||t.z>=1.) continue;
+  for(int c=0;c<4;c++){                            // the first moves in steps, but what is asked of it stays centred on the player
+    vec3 q=p+n*(c==0?.025:c==1?.06:c==2?.20:.80),t=(uSh[c]*vec4(q,1.)).xyz*.5+.5; vec2 e=abs(t.xy-.5-(c==0?uRainP.zw:vec2(0.))); float m=max(e.x,e.y)+(c==0?.04:0.); if(m>.49||t.z>=1.) continue;
     float s=shadowTap(vec3(t.xy,t.z-(c<3?.0005:.0002)),float(c),R*(c==0?1.8:c==1?1.3:1.1)); r=k<1.?mix(s,r,k):s; if(k<1.||m<.44) return r; k=1.-smoothstep(.44,.49,m);
   }
   return r;
@@ -2020,9 +2140,9 @@ void shade(){
   float close=1.-smoothstep(.008,.05,fw); int kind=0; vec3 grain=vec3(0.,1.,0.); float strand=.5,gleam=1.;      // kind: 1 skin, 2 hair, 3 eye
 
 #ifdef P_WALL
-  bool lid=(id==29||id==28)&&abs(N.y)>.7,fac=id==29&&!lid,cur=id==28&&!lid,brick=id==1,stone=id==14; float open=0.,pane=0.,sh=-1.; vec3 glass=vec3(0.);
+  bool lid=(id==29||id==28)&&abs(N.y)>.7,fac=id==29&&!lid,cur=id==28&&!lid,brick=id==1,stone=id==14,known=false; float open=0.,pane=0.,sh=-1.; vec3 glass=vec3(0.);
   if(fac||cur){                                    // a whole wall of windows on one quad
-    vec3 R3=normalize(cross(vec3(0,1,0),N)+vec3(1e-4,0,0)); vec3 d=vec3(dot(-V,R3),-V.y,max(dot(V,N),.05)),sl=vec3(dot(uSun,R3),uSun.y,-dot(uSun,N)); sh=dot(N,uSun)>0.?shadowAt(vP,Ng):0.; float bh=h11(floor(uv.x/64.)*1.7+3.),day=uPal[16].w; int st=int(par*8.+.5);
+    vec3 R3=normalize(cross(vec3(0,1,0),N)+vec3(1e-4,0,0)); vec3 d=vec3(dot(-V,R3),-V.y,max(dot(V,N),.05)),sl=vec3(dot(uSun,R3),uSun.y,-dot(uSun,N)); known=dot(N,uSun)>0.; sh=known?shadowAt(vP,Ng):0.; float bh=h11(floor(uv.x/64.)*1.7+3.),day=uPal[16].w; int st=int(par*8.+.5);
     if(fac){
       const vec4 WR[8]=vec4[8](vec4(.62,.90,2.75,.15),vec4(.74,.85,2.85,.24),vec4(1.34,.95,2.45,.07),vec4(.72,.72,2.92,.34),vec4(1.34,.62,3.04,.50),vec4(1.46,.98,3.18,.06),vec4(1.30,.72,3.02,.20),vec4(.70,.90,2.80,.20));      // half width, sill, head, depth of the reveal
       const vec2 P=vec2(3.2,3.4); vec4 w=WR[st]; vec2 id2=floor(uv/P),q=uv-id2*P-vec2(1.6,0.),lo=vec2(-w.x,w.y),up=vec2(w.x,w.z); float r=h21(id2*1.37+7.3),far=smoothstep(.40,1.0,max(f2.x/P.x,f2.y/P.y)),near=1.-smoothstep(.05,.14,fw),mean=(up.x-lo.x)*(up.y-lo.y)/(P.x*P.y);
@@ -2048,8 +2168,8 @@ void shade(){
       if(st==3){ float rib=inside(vec2(abs(q.x),0.),vec2(1.12,-1.),vec2(1.7,1.),vec2(f2.x,.1)),sp=(1.-step(1.12,abs(q.x))); alb*=mix(mix(1.,.62,sp*(1.-far)),.85,far); N=normalize(N+R3*(.5*bar(q.x,-1.12,.05,f2.x)-.5*bar(q.x,1.12,.05,f2.x))*(1.-far)); dress=0.; }
       if(st==4){ float jt=max(pline(uv.x/3.2,.004,f2.x/3.2),pline(uv.y/3.4,.004,f2.y/3.4)); alb*=1.-.4*jt; }
       if(st==5){ float jt=max(pline(uv.x/1.6,.008,f2.x/1.6),max(bar(q.y,.86,.02,f2.y),bar(q.y,3.30,.02,f2.y))); alb*=1.-.55*mix(jt,.05,far); stone=false; rough=.35; metal=.15; }
-      if(!off||st==4){ float str=ns(vec2(q.x*.9+r*3.,uv.y*.05)); alb*=1.-.20*smoothstep(.45,.75,str)*step(abs(q.x),w.x+.1)*smoothstep(lo.y,lo.y-.7,q.y)*step(q.y,lo.y)*(1.-far); }      // rain streaks under the sills
-      alb=mix(alb,trim,dress); if(dress>.5) brick=stone=false,alb*=.8+.35*ns(uv*.23);
+      if((!off||st==4)&&far<1.&&q.y<lo.y){ float str=textureLod(uNoise,vec2(q.x*.9+r*3.,uv.y*.05),log2(max(fw,1e-5))+7.9).r; alb*=1.-.20*smoothstep(.45,.75,str)*step(abs(q.x),w.x+.1)*smoothstep(lo.y,lo.y-.7,q.y)*step(q.y,lo.y)*(1.-far); }      // rain streaks under the sills
+      alb=mix(alb,trim,dress); if(dress>.5) brick=stone=false,alb*=.8+.35*textureLod(uNoise,uv*.23,log2(max(fw,1e-5))+6.3).r;
       if(jam>.01){ vec3 jn=g.x>up.x?-R3:g.x<lo.x?R3:g.y>up.y?vec3(0,-1,0):vec3(0,1,0); alb=mix(alb,(g.y<lo.y?trim:alb*.85),jam/max(1.-pane,.02)); N=normalize(mix(N,jn,jam)); brick=stone=false; }
     } else {                                       // curtain wall: mullions every 1.6 m, a spandrel band at every 3.9 m floor
       const vec3 TN[6]=vec3[6](vec3(.10,.22,.22),vec3(.20,.13,.07),vec3(.22,.24,.25),vec3(.035,.038,.045),vec3(.07,.20,.13),vec3(.09,.17,.30)); vec3 tn=TN[clamp(st,0,5)]; const vec2 P=vec2(1.6,3.9); vec2 id2=floor(uv/P),q=uv-id2*P; float far=smoothstep(.40,1.0,max(f2.x/P.x,f2.y/P.y)),near=1.-smoothstep(.05,.14,fw),ofw=smoothstep(.35,.9,f2.y/P.y);
@@ -2062,14 +2182,15 @@ void shade(){
     }
   }
   if(lid){ float g=texture(uNoise,vP.xz*.9).b,l=ns(vP.xz*.031); alb=mix(vec3(.17,.155,.14),vec3(.26,.245,.22),h21(floor(vP.xz/30.)))*(.6+.5*l)*(.8+.4*g); rough=.95; }      // the flat top of a box whose walls are one of these
+  gSize=log2(max(fw,1e-5))+8.4;
   if(pane<.996&&brick){                            // running bond, sooty and uneven
     vec2 sz=vec2(.215,.075), b=uv/sz, fb=f2/sz; float rowf=floor(b.y); b.x+=.5*mod(rowf,2.); vec2 c=vec2(floor(b.x),rowf); float far=smoothstep(.25,.9,fb.y);
     float m=max(pline(b.y,.075,fb.y),pline(b.x,.028,fb.x)); float v=mix(h21(c),.5,far),v2=mix(h21(c+9.),.5,far);
     alb=desat(alb,.80); vec3 bc=alb*(.70+.52*v)*mix(vec3(1.06,.96,.92),vec3(.92,1.02,1.06),v2); bc*=mix(1.,.55,step(.95,v2)*(1.-far)); vec3 mort=mix(vec3(.21,.195,.18),alb,.25);
-    alb=mix(bc,mort,m); float soot=ns(uv*vec2(.35,.035)), blot=ns(uv*.09); alb*=.80+.40*blot; alb*=mix(1.,.80,smoothstep(.48,.78,soot)); alb=mix(alb,alb*vec3(1.12,1.08,1.04)+.012,smoothstep(.62,.8,ns(uv*vec2(.22,.11)+.4))*.6);
-    rough=.92; vec4 gt=gr(uv/.5+v*.37,G_BRICK); alb*=mix(1.,gt.a,.55*(1.-m)); rough=mix(rough,gt.b,1.-m); if(hi&&fb.y<.8){ N=onto(N,gt.rg*(.8*(1.-m)*(1.-smoothstep(.002,.010,fw)))); N=bump(N,v*.25*(1.-m)-m,.0032*(1.-far)); }
+    alb=mix(bc,mort,m); float soot=nb(uv*vec2(.35,.035),-2.), blot=nb(uv*.09,-3.5); alb*=.80+.40*blot; alb*=mix(1.,.80,smoothstep(.48,.78,soot)); alb=mix(alb,alb*vec3(1.12,1.08,1.04)+.012,smoothstep(.62,.8,nb(uv*vec2(.22,.11)+.4,-2.7))*.6);
+    rough=.92; vec4 gt=gr(uv/.5+v*.37,G_BRICK); alb*=mix(1.,gt.a,.55*(1.-m)); rough=mix(rough,gt.b,1.-m); if(hi&&fb.y<.8){ if(fw<.010) N=onto(N,gt.rg*(.8*(1.-m)*(1.-smoothstep(.002,.010,fw)))); N=bump(N,v*.25*(1.-m)-m,.0032*(1.-far)); }
   } else if(pane<.996&&stone){                     // cut stone; param = block size
-    vec2 bs=fac?vec2(1.6,.85):mix(vec2(.9,.45),vec2(2.4,1.0),par); vec2 b=uv/bs; b.x+=.5*mod(floor(b.y),2.); float fs=smoothstep(.4,1.2,fw/bs.y),j=max(pline(b.x,.007/bs.x,f2.x/bs.x),pline(b.y,.007/bs.y,f2.y/bs.y)); float g=texture(uNoise,uv*1.1).b,l=ns(uv*.13); alb*=(.74+.20*mix(h21(floor(b)),.5,fs))*(.72+.35*l+.18*g); alb*=1.-.45*j; alb*=mix(1.,.83,smoothstep(.5,.8,ns(uv*vec2(.5,.05)+.2))); vec4 gt=gr(uv,G_STONE); alb*=mix(1.,gt.a,.55); rough=gt.b+.05; if(hi){ N=onto(N,gt.rg*(.9*(1.-j)*(1.-smoothstep(.003,.014,fw)))); N=bump(N,g*.3*close-j,.003); }
+    vec2 bs=fac?vec2(1.6,.85):mix(vec2(.9,.45),vec2(2.4,1.0),par); vec2 b=uv/bs; b.x+=.5*mod(floor(b.y),2.); float fs=smoothstep(.4,1.2,fw/bs.y),j=max(pline(b.x,.007/bs.x,f2.x/bs.x),pline(b.y,.007/bs.y,f2.y/bs.y)); float g=texture(uNoise,uv*1.1).b,l=nb(uv*.13,-2.9); alb*=(.74+.20*mix(h21(floor(b)),.5,fs))*(.72+.35*l+.18*g); alb*=1.-.45*j; alb*=mix(1.,.83,smoothstep(.5,.8,nb(uv*vec2(.5,.05)+.2,-1.5))); vec4 gt=gr(uv,G_STONE); alb*=mix(1.,gt.a,.55); rough=gt.b+.05; if(hi){ if(fw<.014) N=onto(N,gt.rg*(.9*(1.-j)*(1.-smoothstep(.003,.014,fw)))); N=bump(N,g*.3*close-j,.003); }
   } else if(id==4){                                // apartment glass with a room behind it, set in a modelled frame
     vec2 cid=floor(uv/vec2(3.1,3.3)),lq=vec2(uv.x-cid.x*3.1-1.55,uv.y-cid.y*3.3); float r=h21(cid*1.7+floor(vP.xz*.05)); vec3 R3=normalize(cross(vec3(0,1,0),N)+vec3(1e-4,0,0)); sh=shadowAt(vP,N); float share=mix(uHomes,uOffice*.6,step(.8,h21(floor(vP.xz*.02)))),far=smoothstep(.5,1.6,fw),lit=mix(step(1.-share,fract(r*7.13)),share,far);
     vec3 inn=windowCol(vec2(lq.x*1.05,lq.y),vec2(-.72,.9),vec2(.72,2.7),r,vec3(dot(-V,R3),-V.y,max(dot(V,N),.05)),N,V,sh,fw,lit,0.,far);
@@ -2079,36 +2200,37 @@ void shade(){
 #endif
 
 #ifdef P_GROUND
+  gSize=log2(max(fg,1e-5))+8.4;
   if(id==2||id==19){                               // asphalt, and paint worn into it
-    vec2 p=vP.xz; float g=texture(uNoise,p*1.7).b, l=ns(p*.045), q=ns(p*.23+.4); vec4 w1=texture(uWear,p/12.); vec3 a; float ck=0.,seal=0.,oil=0.; bool block=abs(p.x)<88.&&abs(p.y)<6.&&vP.y<3.;
+    vec2 p=vP.xz; float g=texture(uNoise,p*1.7).b, l=nb(p*.045,-4.5), q=nb(p*.23+.4,-2.1); vec4 w1=texture(uWear,p/12.); vec3 a; float ck=0.,seal=0.,oil=0.; bool block=abs(p.x)<88.&&abs(p.y)<6.&&vP.y<3.;
     if(block){                                     // the skate block keeps its own well-worn street
       vec4 w2=texture(uWear,mat2(.8,.6,-.6,.8)*p/17.+.37); a=vec3(.097,.095,.092)*(.72+.38*l+.24*q)*(.72+.56*g); a+=.05*smoothstep(.80,.95,g)*close;                     // aggregate showing through
-      float ln=abs(abs(p.y)-2.); a*=1.+.10*smoothstep(.45,.15,abs(ln-.78)); a*=1.-.24*smoothstep(.55,.05,ln+(q-.5)*.5)*smoothstep(.25,.7,ns(vec2(p.x*.05,3.7))); a*=1.-.42*smoothstep(4.9,6.,abs(p.y)+(q-.5)*.8);      // wheel tracks, drip line, gutter grime
+      float ln=abs(abs(p.y)-2.); a*=1.+.10*smoothstep(.45,.15,abs(ln-.78)); a*=1.-.24*smoothstep(.55,.05,ln+(q-.5)*.5)*smoothstep(.25,.7,nb(vec2(p.x*.05,3.7),-4.3)); a*=1.-.42*smoothstep(4.9,6.,abs(p.y)+(q-.5)*.8);      // wheel tracks, drip line, gutter grime
       vec2 cs=vec2(11.,5.2),pc=floor((p+vec2(3.,.8))/cs),pf=(fract((p+vec2(3.,.8))/cs)-.5)*cs; float hp=h21(pc); if(hp>.60){ vec2 hs=vec2(.6+4.*h21(pc+3.),.45+1.6*h21(pc+5.)); vec2 e=abs(pf-(h22(pc+8.)-.5)*(cs-hs*2.)*.9)-hs; float bd=max(e.x,e.y)+(q-.5)*.05; float in_=smoothstep(.012+fg,-.012,bd); a=mix(a,mix(vec3(.066,.066,.068),vec3(.150,.144,.135),step(.86,hp))*(.7+.35*l+.6*(g-.5)),in_*.9); seal=smoothstep(.034+fg,.02,abs(bd)); w1*=1.-in_; w2*=1.-in_*.8; }  // utility cuts
-      float al=w1.b*smoothstep(.60,.72,ns(p*.052+.23)); ck=max(max(w1.r*smoothstep(.36,.50,l),w2.r*smoothstep(.56,.68,ns(p*.031+.6))),al); seal=max(seal,max(w1.g*smoothstep(.40,.46,ns(p*.027+.1)),smoothstep(.030+fg,.012,abs(p.y+.10*(ns(p*.05)-.5)-.42)))); a*=1.-.30*smoothstep(.62,.72,ns(p*.052+.23)); oil=max(smoothstep(.70,.82,ns(p*.13+.7)),w2.a);
+      float al=w1.b*smoothstep(.60,.72,nb(p*.052+.23,-4.3)); ck=max(max(w1.r*smoothstep(.36,.50,l),w2.r*smoothstep(.56,.68,nb(p*.031+.6,-5.0))),al); seal=max(seal,max(w1.g*smoothstep(.40,.46,nb(p*.027+.1,-5.2)),smoothstep(.030+fg,.012,abs(p.y+.10*(nb(p*.05,-4.3)-.5)-.42)))); a*=1.-.30*smoothstep(.62,.72,nb(p*.052+.23,-4.3)); oil=max(smoothstep(.70,.82,nb(p*.13+.7,-2.9)),w2.a);
     } else {                                       // the rest of the city: lanes worn along the grid, blocks resurfaced at different times, the odd trench
-      bool isl=p.x>-478.&&p.x<1908.&&vP.y<2.; float ax=mod(p.x+528.,176.)-88.,sz=mod(p.y+38.,76.)-38.; bool av=isl&&abs(ax)<13.; float s=av?p.y:p.x,t=av?ax:sz,e=isl?(av?abs(ax)-8.:abs(sz)-6.):-9.; if(isl&&e>4.) t=p.x*.96-p.y*.19,s=p.y,e=-9.; vec2 blk=isl?floor(vec2((p.x+(av?528.:440.))/176.,(p.y+38.)/(av?152.:76.))):floor(p/90.); float age=h21(blk+(av?31.:0.)),big=ns(p*.0063+.2),mid=ns(p*.017+.7);
+      bool isl=p.x>-478.&&p.x<1908.&&vP.y<2.; float ax=mod(p.x+528.,176.)-88.,sz=mod(p.y+38.,76.)-38.; bool av=isl&&abs(ax)<13.; float s=av?p.y:p.x,t=av?ax:sz,e=isl?(av?abs(ax)-8.:abs(sz)-6.):-9.; if(isl&&e>4.) t=p.x*.96-p.y*.19,s=p.y,e=-9.; vec2 blk=isl?floor(vec2((p.x+(av?528.:440.))/176.,(p.y+38.)/(av?152.:76.))):floor(p/90.); float age=h21(blk+(av?31.:0.)),big=nb(p*.0063+.2,-7.3),mid=nb(p*.017+.7,-5.9);
       a=mix(vec3(.040,.041,.044),vec3(.063,.062,.061),age*.7+.3*big)*(.82+.24*mid+.14*l+.10*q)*(.76+.48*g); a+=.028*smoothstep(.80,.95,g)*close*age;
-      float ln=isl||vP.y>3.?(av?abs(fract(t/3.5+.5)-.5)*3.5:abs(abs(t)-1.8)):9.; a*=1.+.09*smoothstep(.50,.10,abs(ln-.78)); a*=1.-.20*smoothstep(.60,.05,ln+(q-.5)*.6)*smoothstep(.30,.75,ns(vec2(s*.031,floor(t/3.5+.5)*.13+.3)));      // polished wheel tracks, a darker drip line between them
+      float ln=isl||vP.y>3.?(av?abs(fract(t/3.5+.5)-.5)*3.5:abs(abs(t)-1.8)):9.; a*=1.+.09*smoothstep(.50,.10,abs(ln-.78)); a*=1.-.20*smoothstep(.60,.05,ln+(q-.5)*.6)*smoothstep(.30,.75,nb(vec2(s*.031,floor(t/3.5+.5)*.13+.3),-5.0));      // polished wheel tracks, a darker drip line between them
       a*=1.-.38*smoothstep(-1.3,.1,e+(q-.5)*1.2)*step(e,3.);
       vec2 cs=vec2(37.,3.3),k=vec2(s+11.*h11(floor(t/cs.y)+3.),t)/cs,pc=floor(k),pf=(k-pc-.5)*cs; float hp=h21(pc+blk*3.); if(hp>.80&&isl){ vec2 hs=vec2(1.2+15.*h21(pc+3.)*h21(pc+4.),.30+1.0*h21(pc+5.)); vec2 e2=abs(pf-(h22(pc+8.)-.5)*(cs-hs*2.)*.9)-hs; float bd=max(e2.x,e2.y)+(q-.5)*.10+(l-.5)*.2,in_=smoothstep(.03+fg,-.03,bd),nw=h21(pc+9.); a=mix(a,mix(vec3(.052,.053,.056),vec3(.104,.102,.098),nw)*(.75+.35*l+.5*(g-.5)),in_*.75); seal=.6*smoothstep(.05+fg,.02,abs(bd))*(1.-smoothstep(.05,.3,fg)); w1*=1.-in_; }
-      float m1=smoothstep(.54,.70,ns(p*.0137+.4))*age; ck=max(w1.r*m1,w1.b*smoothstep(.70,.78,ns(p*.0191+.23))*step(.4,age)*.8); seal=max(seal,w1.g*smoothstep(.55,.62,ns(p*.0113+.1))*.8); 
+      if(max(w1.r,max(w1.g,w1.b))>.008){ float m1=smoothstep(.54,.70,nb(p*.0137+.4,-6.2))*age; ck=max(w1.r*m1,w1.b*smoothstep(.70,.78,nb(p*.0191+.23,-5.7))*step(.4,age)*.8); seal=max(seal,w1.g*smoothstep(.55,.62,nb(p*.0113+.1,-6.5))*.8); }
       if(isl&&h21(floor(p/7.)+3.)>.9875){ vec2 mc=fract(p/7.)*7.-3.5-2.*(h22(floor(p/7.))-.5),mk=abs(fract(mc/.075)-.5); float mr=length(mc),st=mix(smoothstep(.34,.24,max(mk.x,mk.y)),.4,smoothstep(.015,.05,fg)); a=mix(a,mix(vec3(.026,.025,.024),vec3(.085,.080,.074),mr>.345?smoothstep(.006+fg,.0,abs(mr-.352))*-.8+.8:st),smoothstep(.41+fg,.40,mr)); }      // cast iron covers: a waffle of studs in a ring
-      vec2 r2=mat2(.8,.6,-.6,.8)*p; oil=max(smoothstep(.60,.74,ns(r2*.057+.7)*.55+ns(p*.0127+.2)*.45),texture(uWear,r2/23.+.2).a*smoothstep(.55,.70,ns(p*.0091+.5)))*.7;
+      vec2 r2=mat2(.8,.6,-.6,.8)*p; oil=max(smoothstep(.60,.74,nb(r2*.057+.7,-4.1)*.55+nb(p*.0127+.2,-6.3)*.45),0.)*.7; float dr=smoothstep(.55,.70,nb(p*.0091+.5,-6.8)); if(dr>0.) oil=max(oil,textureLod(uWear,r2/23.+.2,gSize-1.9).a*dr*.7);
     }
     a*=1.-.80*ck; a=mix(a,vec3(.020,.020,.022),seal*.88); a*=1.-.36*oil; rough=.94-.20*oil-.14*seal;
-    if(id==19){ float w=smoothstep(.26,.50,texture(uNoise,p*.9+.3).r*.6+ns(p*.17)*.55); w*=1.-.85*ck; a=mix(a,desat(alb,.82)*(.55+.30*q+.16*g),mix(w*.90,.72,smoothstep(.05,.3,fg))); rough=.75; }
-    vec4 gt=gr(p/.9,G_ASPHALT); float gk=(1.-seal)*(1.-.6*oil); a*=mix(1.,gt.a,.45*gk); rough+=(gt.b-.84)*gk; alb=a; if(vP.y<3.&&p.y>-7.) wet=puddle(p); film=pools(p); if(hi) N=normalize(N-vec3(gt.r,0.,gt.g)*(.75*gk*(id==19?.5:1.)*(1.-smoothstep(.003,.016,fg))));
+    if(id==19){ float w=smoothstep(.26,.50,texture(uNoise,p*.9+.3).r*.6+nb(p*.17,-2.6)*.55); w*=1.-.85*ck; a=mix(a,desat(alb,.82)*(.55+.30*q+.16*g),mix(w*.90,.72,smoothstep(.05,.3,fg))); rough=.75; }
+    vec4 gt=gr(p/.9,G_ASPHALT); float gk=(1.-seal)*(1.-.6*oil); a*=mix(1.,gt.a,.45*gk); rough+=(gt.b-.84)*gk; alb=a; if(vP.y<3.&&p.y>-7.) wet=puddle(p); film=pools(p); if(hi&&fg<.016) N=normalize(N-vec3(gt.r,0.,gt.g)*(.75*gk*(id==19?.5:1.)*(1.-smoothstep(.003,.016,fg))));
   } else if(id==3){                                // sidewalk flags with joints, gum, stains and the odd hairline crack
     vec2 p=vP.xz; vec2 c=p/1.52; float j=max(pline(c.x,.0065,fp.x/1.52),pline(c.y,.0065,fp.y/1.52)),ff=smoothstep(.4,1.1,fg/1.52); vec2 ci=floor(c); float t=mix(h21(ci),.5,ff);
-    float g=texture(uNoise,p*1.3).b,l=ns(p*.07),q=ns(p*.31); alb*=(.60+.20*t)*(.68+.36*l+.24*q)*(.84+.32*g)*mix(vec3(1.02,1.,.96),vec3(.96,1.,1.04),mix(h21(ci+2.),.5,ff));
-    vec2 gc=p*2.3; vec2 gi=floor(gc); vec2 go=h22(gi); float gz=h21(gi+4.),gum=smoothstep(.30,.75,ns(p*.043+.6))*step(.74,gz)*smoothstep(.02+fg*2.,-.01,length((fract(gc)-.15-.7*go)*vec2(1.,.8+.5*go.x))-.045-.3*(gz-.74)); alb=mix(alb,vec3(.055),gum*.7);
-    float ck=texture(uWear,p/9.+h22(ci)).r*step(.78,h21(ci+6.))*(1.-ff); alb*=1.-.7*ck; alb*=1.-.60*j; alb*=1.-.30*smoothstep(.58,.78,ns(p*.11+.3)); alb*=1.-.45*texture(uWear,p/10.).a;
+    float g=texture(uNoise,p*1.3).b,l=nb(p*.07,-3.8),q=nb(p*.31,-1.7); alb*=(.60+.20*t)*(.68+.36*l+.24*q)*(.84+.32*g)*mix(vec3(1.02,1.,.96),vec3(.96,1.,1.04),mix(h21(ci+2.),.5,ff));
+    vec2 gc=p*2.3; vec2 gi=floor(gc); vec2 go=h22(gi); float gz=h21(gi+4.),gum=smoothstep(.30,.75,nb(p*.043+.6,-4.5))*step(.74,gz)*smoothstep(.02+fg*2.,-.01,length((fract(gc)-.15-.7*go)*vec2(1.,.8+.5*go.x))-.045-.3*(gz-.74)); alb=mix(alb,vec3(.055),gum*.7);
+    float ck=texture(uWear,p/9.+h22(ci)).r*step(.78,h21(ci+6.))*(1.-ff); alb*=1.-.7*ck; alb*=1.-.60*j; alb*=1.-.30*smoothstep(.58,.78,nb(p*.11+.3,-3.2)); alb*=1.-.45*texture(uWear,p/10.).a;
     wet=puddle(p); film=pools(p)*vec3(1.,.55,1.); bool turn=h21(ci+11.)>.5; vec4 gt=gr((turn?p.yx:p)/1.5,G_SLAB); alb*=mix(1.,gt.a,.55); rough=gt.b+.06; if(hi&&fg<.05){ vec2 sl=(turn?gt.gr:gt.rg)*(.8*(1.-smoothstep(.003,.016,fg))); N=normalize(N-vec3(sl.x,0.,sl.y)); N=bump(N,-j,.0035*(1.-smoothstep(.01,.05,fg))); }
   } else if(id==15){                               // hexagonal plaza pavers
     vec2 p=vP.xz/.32; const vec2 s=vec2(1.,1.7320508); vec4 hc=floor(vec4(p,p-vec2(.5,1.))/s.xyxy)+.5; vec4 h=vec4(p-hc.xy*s,p-(hc.zw+.5)*s); vec4 z=dot(h.xy,h.xy)<dot(h.zw,h.zw)?vec4(h.xy,hc.xy):vec4(h.zw,hc.zw+.5);
-    vec2 a=abs(z.xy); float d=.5-max(dot(a,s*.5),a.x); float k=fg/.32; float j=mix(clamp((.034-d)/max(k,.02)+.5,0.,1.),.13,smoothstep(.12,.45,k)); float fd=1.-smoothstep(.2,.7,k),l=ns(vP.xz*.06),g=texture(uNoise,vP.xz*1.4).b,q=ns(vP.xz*.27+.1),t=mix(.5,h21(z.zw),fd);
-    alb*=(.70+.30*t)*(.66+.42*l+.16*q)*(.84+.32*g)*mix(vec3(1.05,.98,.93),vec3(.95,1.,1.05),mix(.5,h21(z.zw+7.),fd)); alb*=1.-.52*j; alb*=1.-.35*smoothstep(.60,.78,ns(vP.xz*.10+.5)); alb*=1.-.4*texture(uWear,vP.xz/11.).a; wet=puddle(vP.xz); vec4 gt=gr(vP.xz,G_STONE); alb*=mix(1.,gt.a,.5); rough=gt.b+.06; if(hi&&k<.5){ N=normalize(N-vec3(gt.r,0.,gt.g)*(.8*(1.-smoothstep(.003,.016,fg)))); N=bump(N,-j,.0045*fd); }
+    vec2 a=abs(z.xy); float d=.5-max(dot(a,s*.5),a.x); float k=fg/.32; float j=mix(clamp((.034-d)/max(k,.02)+.5,0.,1.),.13,smoothstep(.12,.45,k)); float fd=1.-smoothstep(.2,.7,k),l=nb(vP.xz*.06,-4.1),g=texture(uNoise,vP.xz*1.4).b,q=nb(vP.xz*.27+.1,-1.9),t=mix(.5,h21(z.zw),fd);
+    alb*=(.70+.30*t)*(.66+.42*l+.16*q)*(.84+.32*g)*mix(vec3(1.05,.98,.93),vec3(.95,1.,1.05),mix(.5,h21(z.zw+7.),fd)); alb*=1.-.52*j; alb*=1.-.35*smoothstep(.60,.78,nb(vP.xz*.10+.5,-3.3)); alb*=1.-.4*texture(uWear,vP.xz/11.).a; wet=puddle(vP.xz); vec4 gt=gr(vP.xz,G_STONE); alb*=mix(1.,gt.a,.5); rough=gt.b+.06; if(hi&&k<.5){ N=normalize(N-vec3(gt.r,0.,gt.g)*(.8*(1.-smoothstep(.003,.016,fg)))); N=bump(N,-j,.0045*fd); }
     film=pools(vP.xz)*vec3(1.,.55,1.);
   }
 #endif
@@ -2191,7 +2313,7 @@ void shade(){
 
 #ifdef P_BASE
   if(id==7){                                // metal; param = bare metal amount
-    metal=par; float s=ns(uv*vec2(.7,3.)); vec4 gt=gr(uv/(par>.5?.5:.8),par>.5?G_BRUSHED:G_PAINT); gt=mix(gt,vec4(0.,0.,par>.5?.36:.40,1.),smoothstep(.006,.030,fw)); float chip=par>.5?0.:smoothstep(.52,.36,gt.a)*smoothstep(.34,.62,ns(uv*.061+vP.xz*.017)); rough=clamp(rough*(.75+.5*s)+(gt.b-(par>.5?.36:.40))*.5,.05,1.); alb*=(.82+.3*s)*mix(1.,max(gt.a,.55),.6); if(hi) N=onto(N,gt.rg*((par>.5?.38:.7)*(1.-smoothstep(.002,.012,fw)))); float rust=smoothstep(.60,.86,ns(uv*vec2(.37,.21)+vP.zx*.043)*.65+ns(uv*vec2(1.9,.55))*.45)*(1.-par); rust=max(rust,chip*.8); alb=mix(desat(alb,.82)*mix(.92,1.,par),vec3(.16,.075,.035),rust*.40); rough=mix(rough,.85,rust*.5); clear=(1.-par)*.35*(1.-rust);
+    metal=par; gSize=log2(max(fw,1e-5))+8.4; float s=nb(uv*vec2(.7,3.),.5); vec4 gt=gr(uv/(par>.5?.5:.8),par>.5?G_BRUSHED:G_PAINT); gt=mix(gt,vec4(0.,0.,par>.5?.36:.40,1.),smoothstep(.006,.030,fw)); float chip=par>.5?0.:smoothstep(.52,.36,gt.a)*smoothstep(.34,.62,nb(uv*.061+vP.xz*.017,-4.)); rough=clamp(rough*(.75+.5*s)+(gt.b-(par>.5?.36:.40))*.5,.05,1.); alb*=(.82+.3*s)*mix(1.,max(gt.a,.55),.6); if(hi&&fw<.012) N=onto(N,gt.rg*((par>.5?.38:.7)*(1.-smoothstep(.002,.012,fw)))); float rust=smoothstep(.60,.86,nb(uv*vec2(.37,.21)+vP.zx*.043,-1.8)*.65+nb(uv*vec2(1.9,.55),0.)*.45)*(1.-par); rust=max(rust,chip*.8); alb=mix(desat(alb,.82)*mix(.92,1.,par),vec3(.16,.075,.035),rust*.40); rough=mix(rough,.85,rust*.5); clear=(1.-par)*.35*(1.-rust);
   } else if(id==8||id==9){                         // planks / skate-lite plywood
     if(id==8&&par>.5){ float br=ns(uv*vec2(1.7,.30)); alb*=.45+1.0*br; rough=.95; if(hi) N=bump(N,br*close,.010); }      // bark: furrows running up the trunk
     else { float w=id==8?.14:1.22; float k=floor(uv.y/w); float f=fract(uv.y/w); vec2 q=vec2(uv.x*.35+h11(k)*7.,uv.y*(id==8?3.5:1.2)); float gr=ns(q)*.7+ns(q*vec2(3.,4.))*.3;
@@ -2243,7 +2365,7 @@ void shade(){
     alb=mix(iris,wh,smoothstep(I-w-.02,I+w+.03,r))*mix(.30,1.,vN.w); gleam=vN.w; float dome=(1.-smoothstep(I-.12,I+.06,r)); N=normalize(N+(Tx*uv.x+Ty*uv.y)*.55*dome); rough=mix(.24,.10,dome); spec=.035; wrap=.25; emi=vec3(0.);
   } else if(id==34){                               // hair seen as one mass, plaits and single hairs
     kind=2; if(par<.9){ float x=uv.x,v=uv.y; strand=mix(lockOf(fract(x),v,floor(x)),.5,smoothstep(.0014,.0045,length(fwidth(vP)))*.6); alb*=.58+.8*strand; } grain=along(vec2(dFdx(uv.x),dFdx(uv.y)),vec2(dFdy(uv.x),dFdy(uv.y)),N); wrap=.32; rough=.95; spec=.02; emi=vec3(0.); gleam=vN.w*(par>.9?.35:1.);
-  } else if(id==20){ float g=texture(uNoise,uv*.9).b,l=ns(uv*.07); alb*=(.6+.6*l)*(.8+.4*g); vec4 gt=gr(uv/1.1,G_ASPHALT); alb*=mix(1.,gt.a,.4); rough=gt.b; if(hi) N=onto(N,gt.rg*(.6*(1.-smoothstep(.003,.016,fw))));
+  } else if(id==20){ float g=texture(uNoise,uv*.9).b,l=ns(uv*.07); alb*=(.6+.6*l)*(.8+.4*g); vec4 gt=gr(uv/1.1,G_ASPHALT); alb*=mix(1.,gt.a,.4); rough=gt.b; if(hi&&fw<.016) N=onto(N,gt.rg*(.6*(1.-smoothstep(.003,.016,fw))));
   } else if(id==21){ float f=fract(uv.y/.09),k=smoothstep(.045,.012,f2.y); f=sqrt(max(4.*f*(1.-f),0.)); alb*=mix(.92,.52+.48*f,k); if(hi) N=bump(N,f*k,.004); float bare=smoothstep(.5,.9,par); metal=mix(.35,.95,bare); rough=mix(.5,rough,bare); if(bare>0.) alb*=mix(1.,.82+.3*ns(uv*vec2(.7,3.)),bare);
   } else if(id==23){ rough=.72+.2*texture(uNoise,uv*.7).r; alb*=.8+.4*texture(uNoise,uv*2.).b;
   } else if(id==24){ float g=texture(uNoise,uv*9.).b; alb*=.6+.9*g; rough=.95; }
@@ -2290,6 +2412,9 @@ void shade(){
   }
 #endif
 
+#if defined(P_CUT)&&!defined(LOW)
+  if(uJit.z>0.&&alpha<.30+.40*ign(gl_FragCoord.xy,uJit.z)) discard;      // one sample a pixel: the edge of a leaf comes together over several pictures
+#endif
   // ---- lighting
   float damp=max(min(wet.x,1.),film.x), mw=0.;
   if(damp>0.){ alb*=mix(1.,.46,damp); alb=desat(alb,1.+.25*damp); rough=mix(rough,mix(.38,.27,film.x),damp*.85); spec=mix(spec,.05,damp); N=normalize(mix(N,vec3(0.,1.,0.),damp*.6+.35*film.y)); }
@@ -2298,24 +2423,38 @@ void shade(){
 #endif
   if(!(dot(N,N)>.5)) N=Ng; { vec3 u=dFdx(N),v=dFdy(N); float a=rough*rough; rough=sqrt(sqrt(min(a*a+min(.35*(dot(u,u)+dot(v,v)),.16)*(1.-.85*film.x),1.))); }      // normals that turn within a pixel widen the highlight instead of making it sparkle
   gF0=mix(vec3(spec),alb,metal);
-  float ndl=dot(N,uSun),sn=ndl>-wrap&&uSunCol.g>.002?shadowAt(vP,Ng):0.,dif=max((ndl+wrap)/(1.+wrap),0.)*(id==35?sn*smoothstep(0.,.45,ndl):sn); vec3 ld=uPal[17].rgb*(lampGlow(vP)*(.6+.4*N.y)),ls=vec3(0.); gFilm=Ng.y>.6?film.x:0.; lamps(vP,N,V,rough,wrap,ld,ls); gFilm=0.; if(uIndoor>.5) ld/=1.+.7*max(lum(ld)-.6,0.); vec3 amb=ambient(N,vP.y); vec3 dif3=vec3(dif); if(kind==1){ const vec3 w3=vec3(.36,.24,.18); dif3=max((ndl+w3)/(1.+w3),0.)*mix(sn,1.,.10); amb=mix(amb,ambient(normalize(N+vec3(0.,.8,0.)),vP.y)*vec3(1.05,.99,.95),.5); } if(kind==3) dif3*=.66;
+#ifdef P_WALL
+  if(pane>=.999){                                  // nothing but glass in this pixel: what lies behind it is reckoned already, only the shine of the lamps is missing
+    vec3 ld=vec3(0.),ls=ld; lamps(vP,N,V,rough,wrap,ld,ls); if(!hi&&uIndoor>.5) emi=min(emi,vec3(2.)); oC=out_(glass+ls*.5+emi,0.);
+#ifndef LOW
+    gN=N; gS=(.04+.96*pow(1.-clamp(dot(N,V),.03,1.),5.))*(1.-hazeAmt(vP)); gR=.06;
+#endif
+    return;
+  }
+#else
+  const bool known=false; const float sh=0.;
+#endif
+  float ndl=dot(N,uSun),sn=ndl>-wrap&&uSunCol.g>.002?known?sh:shadowAt(vP,Ng):0.,dif=max((ndl+wrap)/(1.+wrap),0.)*(id==35?sn*smoothstep(0.,.45,ndl):sn); vec3 ld=uPal[17].rgb*(lampGlow(vP)*(.6+.4*N.y)),ls=vec3(0.); gFilm=Ng.y>.6?film.x:0.;
+#ifdef P_BASE
+  gCoat=clear;
+#endif
+  lamps(vP,N,V,rough,wrap,ld,ls); gFilm=0.; if(uIndoor>.5) ld/=1.+.7*max(lum(ld)-.6,0.); vec3 amb=ambient(N,vP.y); vec3 dif3=vec3(dif); if(kind==1){ const vec3 w3=vec3(.36,.24,.18); dif3=max((ndl+w3)/(1.+w3),0.)*mix(sn,1.,.10); amb=mix(amb,ambient(normalize(N+vec3(0.,.8,0.)),vP.y)*vec3(1.05,.99,.95),.5); } if(kind==3) dif3*=.66;
   vec3 F0=mix(vec3(spec),alb,metal),dcol=alb*(1.-metal);
   vec3 H=normalize(V+uSun); float a=max(rough*rough,.012),nh=max(dot(N,H),0.),vh=clamp(dot(V,H),0.,1.),nv=clamp(dot(N,V),.03,1.),nl=max(ndl,0.),a2=a*a; vec2 ab=splitSum(rough,nv); vec3 ec=1.+F0*(1./max(ab.x+ab.y,.05)-1.),own=F0*ab.x+ab.y;      // own: what the surface mirrors of light from all round. ec: light that bounces more than once between its facets
   vec3 c=dcol*(1.-own)*(uSunCol*dif3*burley(nl,nv,vh,rough)+amb+ld)+(kind==2?.2:1.)*ls*ec;
   if(sn>0.&&kind!=2){ float dd=nh*nh*(a2-1.)+1.,f=1.-vh; f=f*f*f*f*f; c+=uSunCol*(F0*(1.-f)+f)*ec*(min(a2/(dd*dd)*ggxV(nl,nv,a2)*.6,18.)*nl*sn); }
   vec3 R=reflect(-V,N);
 #ifdef P_GROUND
-  if(film.x>0.&&Ng.y>.6){ mw=(.05+.95*pow(1.-clamp(dot(normalize(mix(N,vec3(0,1,0),film.y)),V),0.,1.),3.5))*mix(film.x*.95,1.,film.y)*(1.-wet.y); c*=1.-.35*film.y*film.z; } else if(hi&&uNight>.01&&Ng.y>.6) mw=uNight*(id==2||id==19?.62:.20)*pow(1.-max(V.y,0.),3.)*(1.-wet.y)*(.55+.9*ns(vP.xz*.05));      // the reflection itself is added by the screen-space pass
+  if(film.x>0.&&Ng.y>.6){ mw=(.05+.95*pow(1.-clamp(dot(normalize(mix(N,vec3(0,1,0),film.y)),V),0.,1.),3.5))*mix(film.x*.95,1.,film.y)*(1.-wet.y); c*=1.-.35*film.y*film.z; } else if(hi&&uNight>.01&&Ng.y>.6) mw=uNight*(id==2||id==19?.62:.20)*pow(1.-max(V.y,0.),3.)*(1.-wet.y)*(.55+.9*nb(vP.xz*.05,-4.3));      // the reflection itself is added by the screen-space pass
   if(!hi||mw==0.||film.x<=0.)
 #endif
   c+=ENV(normalize(mix(R,N,a*rough*.6)),rough)*own*ec*(uIndoor>.5?smoothstep(-.35,.25,dot(R,Ng)):mix(.55,1.,metal)*(1.-.45*smoothstep(.5,1.,rough)));      // little of the open sky reaches a surface down in a street
 #ifdef P_BASE
   if(clear>0.){
     float f0=id==17?.062:.04, Fc=f0+(1.-f0)*pow(1.-nv,5.);
-    vec3 dl=vec3(0.),sl=dl; gF0=vec3(.04); if(uGridP.w>.5) lamps(vP,N,V,.12,0.,dl,sl);
     vec3 coat=id==17?bodyReflection(R,mix(.070,.046,uWet)):ENV(R,mix(.05,.20,uNight));
     c=mix(c,coat,Fc*clear);
-    c+=(uSunCol*pow(clamp(dot(R,uSun),0.,1.),520.)*4.5*sn+sl)*clear;
+    c+=(uSunCol*pow(clamp(dot(R,uSun),0.,1.),520.)*4.5*sn+gShine)*clear;
   }
   if((kind>0||id==11||id==35)&&uNight>.01) c+=dcol*vec3(.70,.82,1.)*uNight*(.055+.24*pow(1.-nv,2.5)*max(.35+N.y,0.))*(1.-smoothstep(6.,16.,distance(vP,uCam)));      // people close by never sink into the dark altogether
 #endif
@@ -2363,14 +2502,20 @@ void main(){ shade();
 #ifndef LOW
   oV=vWas.z>.05?gl_FragCoord.xy/uRes-uJit.xy-(vWas.xy/vWas.z*.5+.5):vec2(9.); if(!(dot(gN,gN)>.5)) gN=normalize(vN.xyz+vec3(0.,1e-4,0.));
   oG=vec4(octE(gN),(floor(clamp(gR,0.,1.)*31.+.5)*32.+floor(sqrt(clamp(gS,0.,1.))*31.+.5))/1023.,0.);
-#ifdef P_CUT
-  if(uJit.z>0.&&oC.a<.30+.40*ign(gl_FragCoord.xy,uJit.z)) discard;        // one sample a pixel: the edge of a leaf comes together over several pictures
-#endif
 #endif
 }
 )GLSL";
 // ---- helper, particle and post shaders ----
 
+// Puts rectangles of a kept shadow map back into the one that is drawn on. uRun: x and y of both corners in 32nds of the map, six bits each.
+static const char *VS_AGAIN = R"GLSL(
+uniform ivec4 uRun[64];
+void main(){ int i=gl_VertexID/6,c=gl_VertexID%6,r=uRun[i>>2][i&3]; vec2 a=vec2(r&63,(r>>6)&63),b=vec2((r>>12)&63,(r>>18)&63); gl_Position=vec4(vec2(c==1||c==2||c==4?b.x:a.x,c>1&&c!=3?b.y:a.y)/16.-1.,0.,1.); }
+)GLSL";
+static const char *FS_AGAIN = R"GLSL(
+uniform sampler2DArray uShadow; uniform int uLayer;
+void main(){ gl_FragDepth=texelFetch(uShadow,ivec3(ivec2(gl_FragCoord.xy),uLayer),0).r; }
+)GLSL";
 static const char *FS_DEPTH = R"GLSL(
 in vec3 vP; in vec2 vUV; flat in int vId;
 uniform sampler2DArray uAtlas;
@@ -2379,8 +2524,28 @@ void main(){ int id=vId&255; if(id==13){ vec2 g=vec2(vUV.x+vUV.y,vUV.x-vUV.y)/.0
   if(id==6&&texture(uAtlas,vec3(fract(vUV.x),vUV.y,floor(vUV.x))).a<.4) discard; }
 )GLSL";
 
+// The same for the main view, see Renderer::lay(): depth only where the scene shader is sure to keep its pixel. It asks as that does and is a little stricter. Locks of hair are left to it.
+static const char *FS_KEEP = R"GLSL(
+in vec3 vP; in vec2 vUV; flat in int vId; uniform sampler2DArray uAtlas; uniform float uTurn;
+float ign(vec2 p,float f){ p+=5.588238*mod(f,64.); return fract(52.9829189*fract(dot(p,vec2(.06711056,.00583715)))); }
+void main(){ int id=vId&255; float par=float((vId>>8)&255)/255.,alpha=1.; vec2 uv=vUV,dx=dFdx(uv),dy=dFdy(uv);
+  if(id==6){ alpha=texture(uAtlas,vec3(fract(uv.x),uv.y,floor(uv.x))).a; if(alpha<.36) discard; if(par>.5) alpha=1.; }
+  else if(id==12){ vec4 t=textureGrad(uLeaf,vec3(leafUV(uv,par),leafLayer(par,length(dFdx(vP))/max(length(dx),1e-7))),dx,dy); alpha=clamp((t.a-.5)/max(fwidth(t.a),.02)+.5,0.,1.); }
+  else if(id==33) discard;
+  else { vec2 g=vec2(uv.x+uv.y,uv.x-uv.y)/.085,f=abs(fract(g)-.5),f2=max(abs(dx),abs(dy))+1e-6; float d=.5-max(f.x,f.y),k=max(f2.x,f2.y)/.085; if(mix(1.-smoothstep(.10,.10+k*1.4,d),.36,smoothstep(.5,1.4,k))<.07) discard; alpha=.30+.40*mix(1.-smoothstep(.10-k*.7,.10+k*.7,d),.36,smoothstep(.4,1.,k)); }
+  if(alpha<.303+.40*ign(gl_FragCoord.xy,uTurn)) discard; }
+)GLSL";
+
 static const char *VS_FULL = R"GLSL(
-out vec2 q; void main(){ q=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(q*2.-1.,.99999,1.); }
+out vec2 q;
+#ifdef EYE
+flat out float vEye; uniform sampler2D uMeter;
+#endif
+void main(){ q=vec2((gl_VertexID<<1)&2,gl_VertexID&2); gl_Position=vec4(q*2.-1.,.99999,1.);
+#ifdef EYE
+  vEye=texelFetch(uMeter,ivec2(0),0).r;
+#endif
+}
 )GLSL";
 
 static const char *FS_SKY = R"GLSL(
@@ -2429,9 +2594,11 @@ void main(){ float r=length(vQ),a,k=vK.x,sd=vK.y; vec3 c=vC.rgb; oR=vec4(0.,0.,0
 static const char *VS_RAIN = R"GLSL(
 uniform mat4 uVP; uniform sampler2D uRoof; out vec2 vQ; out vec3 vC; 
 void main(){ int i=gl_VertexID/6,c=gl_VertexID%6; vec2 q=vec2(c==1||c==2||c==4?1.:-1.,c>1&&c!=3?1.:0.); float s=float(i); vec3 h=vec3(h11(s*.717+1.),h11(s*1.313+7.),h11(s*.531+3.)); const vec3 B=vec3(30.,16.,30.); vec3 v=vec3(-1.1,-8.6-1.6*h.x,.7);
-  vec3 p=uCam+mod(h*B+v*uTime-uCam,B)-B*.5; vec4 t=uRainM*vec4(p,1.); vec2 u=t.xy*.5+.5; bool dry=min(u.x,u.y)>0.&&max(u.x,u.y)<1.&&texture(uRoof,u).r<t.z*.5+.5-.0005;
-  vec3 e=p-uCam; float d=length(e); vec3 dir=normalize(v),sd=normalize(cross(dir,e)); float w=max(.0018,d*1.1/uRes.y),al=min(.0018/w*2.,1.)*smoothstep(15.,8.,d)*smoothstep(.8,3.5,d); vec3 l=uPal[8].rgb*.50+uSunCol*.05,sp=vec3(0.); lamps(p,vec3(0,1,0),vec3(0,1,0),1.,3.,l,sp); vC=min(l,vec3(.8))*al; vQ=vec2(q.x,q.y);
-  p+=sd*q.x*w+dir*(q.y*(.22+.16*h.x)); gl_Position=dry||h.z>uRain*1.05?vec4(0.,0.,2.,1.):uVP*vec4(p,1.); }
+  vec3 p=uCam+mod(h*B+v*uTime-uCam,B)-B*.5; vec3 dir=normalize(v); vec4 k=uVP*vec4(p+dir*.15,1.); vec2 m=.25+.25*vec2(length(vec3(uVP[0].x,uVP[1].x,uVP[2].x)),length(vec3(uVP[0].y,uVP[1].y,uVP[2].y)));
+  gl_Position=vec4(0.,0.,2.,1.); vQ=vec2(0.); vC=vec3(0.); if(h.z>uRain*1.05||k.w<-.25||any(greaterThan(abs(k.xy),k.w+m))) return;      // most fall beside the picture and need no lamps
+  vec4 t=uRainM*vec4(p,1.); vec2 u=t.xy*.5+.5; if(min(u.x,u.y)>0.&&max(u.x,u.y)<1.&&textureLod(uRoof,u,0.).r<t.z*.5+.5-.0005) return;
+  vec3 e=p-uCam; float d=length(e); vec3 sd=normalize(cross(dir,e)); float w=max(.0018,d*1.1/uRes.y),al=min(.0018/w*2.,1.)*smoothstep(15.,8.,d)*smoothstep(.8,3.5,d); vec3 l=uPal[8].rgb*.50+uSunCol*.05,sp=vec3(0.); lamps(p,vec3(0,1,0),vec3(0,1,0),1.,3.,l,sp); vC=min(l,vec3(.8))*al; vQ=vec2(q.x,q.y);
+  p+=sd*q.x*w+dir*(q.y*(.22+.16*h.x)); gl_Position=uVP*vec4(p,1.); }
 )GLSL";
 static const char *FS_RAIN = R"GLSL(
 in vec2 vQ; in vec3 vC; layout(location=0) out vec4 o; layout(location=2) out vec4 oR; void main(){ oR=vec4(0.,0.,0.,.34); float a=(1.-abs(vQ.x))*smoothstep(0.,.25,vQ.y)*smoothstep(1.,.6,vQ.y)*.62; o=vec4(vC*a,a*.16); }
@@ -2448,7 +2615,7 @@ out vec4 o; uniform float uFrame; uniform int uBit; void main(){ if(((int(ign(gl
 // everything from here; what is not found comes from the sky and the stand-in canyon. All other glossy things already hold their share of the surroundings, so
 // they get the difference between what the ray finds and that.
 static const char *FS_SSR = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uTex,uZ,uNrm; uniform mat4 uVP; uniform vec3 uRight,uUp,uFwd; uniform float uFrame;
+in vec2 q; out vec4 o; uniform sampler2D uTex,uZ,uNrm,uDim; uniform mat4 uVP; uniform vec3 uRight,uUp,uFwd; uniform float uFrame;
 vec3 at(vec2 u,float z){ return uCam+(uFwd+uRight*(u.x*2.-1.)+uUp*(u.y*2.-1.))*z; }
 vec3 boxedAt(vec3 w,vec3 d){ if(uIndoor<.5||any(lessThan(w,uProbe[1].xyz-.3))||any(greaterThan(w,uProbe[2].xyz+.3))) return d; vec3 i=d+1e-5*(step(0.,d)*2.-1.),k=max((uProbe[1].xyz-w)/i,(uProbe[2].xyz-w)/i); return w+d*min(k.x,min(k.y,k.z))-uProbe[0].xyz; }      // as boxed() in the scene
 void main(){ float m=textureLod(uTex,q,0.).a; vec4 g=uFrame<0.?vec4(0.):texelFetch(uNrm,ivec2(gl_FragCoord.xy)*2,0); vec2 rs=glossOf(g); bool own=m<.004; if(own&&(rs.y<.02||rs.x>.62)){ o=vec4(0.); return; }
@@ -2461,32 +2628,40 @@ void main(){ float m=textureLod(uTex,q,0.).a; vec4 g=uFrame<0.?vec4(0.):texelFet
     vec3 f=normalize(vec3(-V.x,0.,-V.z)+1e-5); n=normalize(n+f*(r.x-.5)*rg*1.2+cross(f,vec3(0,1,0))*(r.y-.5)*rg*.22);                   // roughness smears along the line of sight, which is what draws lamps out into long streaks
     R=reflect(-V,n); if(R.y<.01) R=normalize(vec3(R.x,.01,R.z)); c=envAt(R,.12,p.y+1.);
   }
-  float t=(own?.04:.12)+z*.012,s0=0.,L=0.; bool hit=false,hid=false; float grow=1.24+.06*r.x,most=own?90.:900.;
-  for(int i=0;i<26;i++){ vec3 w=p+R*t; vec4 h=uVP*vec4(w,1.); if(h.w<.1) break; vec2 u=h.xy/h.w*.5+.5; if(min(u.x,u.y)<0.||max(u.x,u.y)>1.) break; float zz=textureLod(uZ,u,0.).r,dz=h.w-zz; if(dz>(own?.012*z:0.)&&dz<(own?.25:.6)+(t-s0)*1.5){ hit=true; L=t; break; } hid=hid||dz>0.; s0=t; t=t*grow+(own?.05:.10); if(t>most) break; }
-  if(hit){ float a=s0,b=L; for(int i=0;i<5;i++){ float mt=(a+b)*.5; vec4 h=uVP*vec4(p+R*mt,1.); vec2 u=h.xy/h.w*.5+.5; if(h.w>textureLod(uZ,u,0.).r) b=mt; else a=mt; } vec4 h=uVP*vec4(p+R*b,1.); vec2 u=h.xy/h.w*.5+.5; vec2 e=smoothstep(vec2(0.),vec2(.06,.10),min(u,1.-u)); float sp=rg*b/(z+b*.6)*uRes.y*1.5; float ml=clamp(log2(max(sp,1.)),own?1.5:0.,5.); vec3 k=textureLod(uTex,u+(r.yx-.5)*exp2(ml)*.6/uRes,ml).rgb; float l=lum(k)*uExp;
+  float t=(own?.04:.12)+z*.012,s0=0.,L=0.; bool hit=false,hid=false; float grow=1.24+.06*r.x,most=own?90.:900.; vec4 h0=uVP*vec4(p,1.),hd=uVP*vec4(R,0.);
+  for(int i=0;i<26;i++){ vec4 h=h0+hd*t; if(h.w<.1) break; vec2 u=h.xy/h.w*.5+.5; if(min(u.x,u.y)<0.||max(u.x,u.y)>1.) break; float zz=textureLod(uZ,u,0.).r,dz=h.w-zz; if(dz>(own?.012*z:0.)&&dz<(own?.25:.6)+(t-s0)*1.5){ hit=true; L=t; break; } hid=hid||dz>0.; s0=t; t=t*grow+(own?.05:.10); if(t>most) break; }
+  if(hit){ float a=s0,b=L; for(int i=0;i<5;i++){ float mt=(a+b)*.5; vec4 h=h0+hd*mt; vec2 u=h.xy/h.w*.5+.5; if(h.w>textureLod(uZ,u,0.).r) b=mt; else a=mt; } vec4 h=h0+hd*b; vec2 u=h.xy/h.w*.5+.5; vec2 e=smoothstep(vec2(0.),vec2(.06,.10),min(u,1.-u)); float sp=rg*b/(z+b*.6)*uRes.y*1.5; float ml=clamp(log2(max(sp,1.)),own?1.5:0.,5.); vec2 at_=u+(r.yx-.5)*exp2(ml)*.6/uRes; vec3 k=textureLod(uDim,at_,max(ml-1.,0.)).rgb; if(ml<1.) k=mix(textureLod(uTex,at_,0.).rgb,k,ml); float l=lum(k)*uExp;
     if(own){ k*=min(1.,mix(3.5,.8,smoothstep(.10,.34,rs.x))/max(l,1e-3)); float f=e.x*e.y*smoothstep(.62,.42,rs.x)*smoothstep(.75,.35,dot(R,V))*smoothstep(160.,100.,z); c=(k-envAt(boxedAt(p,R),rs.x,p.y))*f; }
     else { k*=min(1.+uNight*4.5*smoothstep(.04,.32,l),mix(6.,1.5,smoothstep(.01,.10,rg))/max(l,1e-3)); c=mix(c,k,e.x*e.y); } }        // signs are far brighter than a picture can show: their reflections say so
   else if(hid&&!own) c*=mix(.85,.40,uNight);           // lost behind something close: most likely a dark wall, not open sky
   if(own) m=rs.y; o=vec4(c*m,m); }
 )GLSL";
-// Puts the picture together before it is smoothed over time: occlusion, contact shadows, reflections and the light in the air.
+// Averages the reflections of neighbours, half size, since every pixel followed another ray. rgb: what is mirrored, times a: how much of it this place takes.
+static const char *FS_MELLOW = R"GLSL(
+in vec2 q; out vec4 o; uniform sampler2D uSsr,uZ,uNrm; uniform float uFrame;
+void main(){ ivec2 px=ivec2(gl_FragCoord.xy); vec2 e=1./vec2(textureSize(uZ,0)); vec4 near_=textureGather(uSsr,q+e,3)+textureGather(uSsr,q-e,3)+textureGather(uSsr,q+vec2(e.x,-e.y),3)+textureGather(uSsr,q+vec2(-e.x,e.y),3); if(near_.x+near_.y+near_.z+near_.w<.004){ o=vec4(0.); return; }
+  vec2 rs=uFrame<0.?vec2(1.,0.):glossOf(texelFetch(uNrm,px*2,0)); float m=texelFetch(uSsr,px,0).a,z=texelFetch(uZ,px,0).r; bool own=rs.y>.004&&rs.x<=.62&&abs(m-rs.y)<.004; int N=own&&rs.x<.14?1:2; float an=ign(gl_FragCoord.xy,max(uFrame,0.))*1.5708; mat2 T=own?mat2(cos(an),sin(an),-sin(an),cos(an))*(.4+rs.x*3.):mat2(1.); vec4 s=vec4(0.);
+  for(int y=0;y<=N;y++)for(int x=0;x<=N;x++){ vec2 g=(vec2(x,y)-float(N)*.5)*(N>1?1.5:1.),u=q+T*g*e; vec4 t=texture(uSsr,u); float k=step(.004,t.a)*(g.x==0.?.67:1.)*(g.y==0.?.67:1.)/((1.+abs(texture(uZ,u).r-z)*(own?3.:.6))*(1.+abs(lum(t.rgb))*uExp*.35)); s+=t*k; }
+  if(s.a<1e-4){ o=vec4(0.); return; } m=max(m,.02); o=vec4(s.rgb/s.a*m,m); }
+)GLSL";
+// Puts the picture together: occlusion, contact shadows, what the ground mirrors, the light in the air. uOn: reflections, light in the air, and whether to squeeze
+// what is bright, as the smoothing over time wants it.
 static const char *FS_COMP = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uTex,uSsr,uZ,uAir,uAO,uNrm; uniform float uFrame; uniform vec3 uOn;
-void main(){ ivec2 px=ivec2(gl_FragCoord.xy); vec4 s0=texelFetch(uTex,px,0); vec3 c=s0.rgb; vec2 e=1./vec2(textureSize(uZ,0)); float z=texture(uZ,q).r;
-  vec3 a=texture(uAO,q).rgb; c*=mix(1.,a.r,.90-.55*smoothstep(.35,1.4,lum(c)*uExp))*a.b;        // occlusion mostly dims ambient light
-  if(uOn.x>0.){ vec2 rs=uFrame<0.?vec2(1.,0.):glossOf(texelFetch(uNrm,px,0)); bool own=s0.a<.004; float m=own?rs.y:s0.a;
-    if(m>.004&&!(own&&rs.x>.62)){ vec4 s=vec4(0.); int N=own&&rs.x<.14?1:2; float an=ign(gl_FragCoord.xy,max(uFrame,0.))*1.5708; mat2 T=own?mat2(cos(an),sin(an),-sin(an),cos(an))*(.4+rs.x*3.):mat2(1.25); for(int y=-N;y<N;y++)for(int x=-N;x<N;x++){ vec2 u=q+T*(vec2(x,y)+.5)*e; vec4 t=texture(uSsr,u); float k=step(.004,t.a)/((1.+abs(texture(uZ,u).r-z)*(own?3.:.6))*(1.+abs(lum(t.rgb))*uExp*.35)); s+=t*k; } s.rgb/=max(s.a,1e-4); if(own) c=max(c+s.rgb*m,c*.25); else c+=s.rgb*texture(uSsr,q).a*m; } }
+in vec2 q; out vec4 o; uniform sampler2D uTex,uSsr,uAir,uAO,uNrm; uniform float uFrame; uniform vec3 uOn;
+void main(){ ivec2 px=ivec2(gl_FragCoord.xy); vec4 s=texelFetch(uTex,px,0); vec3 c=s.rgb,a=texture(uAO,q).rgb; c*=mix(1.,a.r,.90-.55*smoothstep(.35,1.4,lum(c)*uExp))*a.b;        // occlusion mostly dims ambient light
+  if(uOn.x>0.){ vec4 r=texture(uSsr,q); if(r.a>0.){ if(s.a>=.004) c+=r.rgb*s.a; else if(uFrame>=0.){ vec2 rs=glossOf(texelFetch(uNrm,px,0)); if(rs.y>.004&&rs.x<=.62) c=max(c+r.rgb/r.a*rs.y,c*.25); } } }
   if(uOn.y>0.) c+=texture(uAir,q).rgb;
-  c=mix(c,vec3(0.),isnan(c)); o=vec4(clamp(c,0.,60.),1.); }
+  c=clamp(mix(c,vec3(0.),isnan(c)),0.,60.); if(uOn.z>0.) c/=1.+lum(c)*uExp; o=vec4(c,1.); }
 )GLSL";
 // Light scattered by the air between the eye and what it sees, half size: halos around lamps and the beams of headlights. uL: place and beam (cosine of its
 // half angle, 0 all round), colour, direction of each of the strongest lights in view. uDust: how much floating dust breaks it up. uShaft: sunlight that
 // comes between the houses, followed through the shadow maps.
 static const char *FS_AIR = R"GLSL(
 in vec2 q; out vec4 o; uniform sampler2D uZ; uniform vec3 uRight,uUp,uFwd; uniform vec4 uL[45]; uniform int uN; uniform float uDens,uDust,uShaft,uFrame; uniform sampler2DArrayShadow uShadow;
+float wide(float y,float x){ float r=(abs(x)-y)/(abs(x)+y),a=(.1963*r*r-.9817)*r+.7854; return x<0.?PI-a:a; }      // atan(y,x) for y>0, right to a hundredth
 float dust(vec3 p){ return nsl(p.xz*.045+vec2(uTime*.004,p.y*.05),1.)*.6+nsl(p.xy*.11+vec2(-uTime*.006,p.z*.07),1.)*.4; }
 void main(){ float z=min(texelFetch(uZ,ivec2(gl_FragCoord.xy),0).r,900.); vec3 d=uFwd+uRight*(q.x*2.-1.)+uUp*(q.y*2.-1.); float k=length(d),D=z*k; d/=k; vec3 s=vec3(0.);
-  for(int i=0;i<uN;i++){ vec4 A=uL[i*3]; vec3 B=uL[i*3+1].rgb,l=A.xyz-uCam; float b=dot(l,d),h=sqrt(max(dot(l,l)-b*b,0.)+.06),g=(atan((D-b)/h)+atan(b/h))/h,near_=clamp(b,0.,D); if(A.w>0.){ vec3 e=d*near_-l; float c=dot(e,uL[i*3+2].xyz)/(length(e)+1e-3); g*=smoothstep(A.w-.05,1.,c)*1.6+.05; } g=max(g-.02,0.); if(uDust>0.&&g>.004) g*=mix(1.,.35+1.3*smoothstep(.2,.8,dust(uCam+d*near_)),uDust); s+=B*g; }
+  for(int i=0;i<uN;i++){ vec4 A=uL[i*3]; vec3 B=uL[i*3+1].rgb,l=A.xyz-uCam; float b=dot(l,d),h=sqrt(max(dot(l,l)-b*b,0.)+.06),g=wide(D*h,h*h-(D-b)*b)/h,near_=clamp(b,0.,D); if(A.w>0.){ vec3 e=d*near_-l; float c=dot(e,uL[i*3+2].xyz)/(length(e)+1e-3); g*=smoothstep(A.w-.05,1.,c)*1.6+.05; } g=max(g-.02,0.); if(uDust>0.&&g>.004) g*=mix(1.,.35+1.3*smoothstep(.2,.8,dust(uCam+d*near_)),uDust); s+=B*g; }
   s*=uDens;
   if(uShaft>0.){ float far_=min(D,170.),j=ign(gl_FragCoord.xy,max(uFrame,0.)),lit=0.; for(int i=0;i<12;i++){ float f=(float(i)+j)/12.,t=far_*f*f; vec3 p=uCam+d*t; float v=1.; for(int c=1;c<4;c++){ vec3 w=(uSh[c]*vec4(p,1.)).xyz*.5+.5; vec2 e=abs(w.xy-.5); if(max(e.x,e.y)<.48&&w.z<1.){ v=texture(uShadow,vec4(w.xy,float(c),w.z-.0008)); break; } } lit+=v*f*exp(-max(p.y,0.)*.02); }
     float mu=max(dot(d,uSun),0.); s+=uSunCol*(lit*far_/6.*uShaft*(.03+.50*pow(mu,3.)+2.2*pow(mu,24.))); }
@@ -2513,12 +2688,13 @@ static const char *FS_COPY = R"GLSL(
 in vec2 q; out vec4 o; uniform sampler2D uTex; void main(){ o=vec4(texture(uTex,q).rgb,0.); }
 )GLSL";
 // The eye's own exposure: brightness of the picture, weighted to its middle and the ground, smoothed over time in a single pixel. uRate 1 takes the new value
-// at once.
+// at once. It looks at the picture before that is smoothed over time, uSqz 1: with what is bright squeezed.
 static const char *FS_METER = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uTex,uZ; uniform float uRate; uniform vec2 uLim; void main(){ float s=0.,w=0.; for(int y=0;y<11;y++)for(int x=0;x<17;x++){ vec2 u=(vec2(x,y)+.5)/vec2(17.,11.),c=u-vec2(.5,.42); float k=exp(-dot(c,c)*5.)*(texture(uZ,u).r>3000.?.25:1.); s+=k*log2(clamp(lum(textureLod(uTex,u,0.).rgb)*uExp,.006,2.5)); w+=k; }
+in vec2 q; out vec4 o; uniform sampler2D uTex,uZ; uniform float uRate,uSqz; uniform vec2 uLim; void main(){ float s=0.,w=0.; for(int y=0;y<11;y++){ vec4 t[17]; for(int x=0;x<17;x++){ vec2 u=(vec2(x,y)+.5)/vec2(17.,11.); t[x]=vec4(textureLod(uTex,u,0.).rgb,texture(uZ,u).r); }      // a row of reads at once
+    for(int x=0;x<17;x++){ vec2 c=(vec2(x,y)+.5)/vec2(17.,11.)-vec2(.5,.42); float k=exp(-dot(c,c)*5.)*(t[x].a>3000.?.25:1.); float l=lum(t[x].rgb)*uExp; l/=max(1.-l*uSqz,.015); s+=k*log2(clamp(l,.006,2.5)); w+=k; } }
   float want=exp2(clamp((log2(mix(.185,.074,uNight))-s/w)*mix(.42,.30,uNight),uLim.x,uLim.y)); if(!(want>.05&&want<20.)) want=1.; float m=s/w; if(!(abs(m)<50.)) m=0.; o=vec4(want,m,0.,clamp(uRate,0.,1.)); }
 )GLSL";
-// Occlusion of the light from all around, half size: along two lines through each pixel it finds how far the horizon rises on both sides and takes the share of
+// Occlusion of the light from all around, half size: along a line through each pixel it finds how far the horizon rises on both sides and takes the share of
 // the sky between them (ground truth ambient occlusion). b: a short shadow ray through the picture towards the sun, or towards whichever lamp lights the place
 // most, for the contact that shadow maps are too coarse for. Other angles every picture; the smoothing over time adds them up.
 static const char *FS_AO = R"GLSL(
@@ -2527,93 +2703,106 @@ vec3 pos(vec2 u){ ivec2 i=clamp(ivec2(u*uRes),ivec2(0),ivec2(uRes)-1); vec2 t=(v
 void main(){ ivec2 px=ivec2(gl_FragCoord.xy); float z=texelFetch(uZ,px,0).r; if(z>140.){ o=vec4(1.); return; } vec3 p=pos(q),V=normalize(-p),n; vec2 e=1./uRes;
   vec4 g=uFrame<0.?vec4(0.):texelFetch(uNrm,px*2,0); if(g.x+g.y>0.) n=octD(g.xy); else { vec3 a=pos(q+vec2(e.x,0))-p,b=p-pos(q-vec2(e.x,0)),c=pos(q+vec2(0,e.y))-p,d=p-pos(q-vec2(0,e.y)); n=normalize(cross(dot(a,a)<dot(b,b)?a:b,dot(c,c)<dot(d,d)?c:d)); }
   if(dot(n,V)<.02) n=normalize(n+V*(.03-dot(n,V)));
-  const float R=1.4; float N1=ign(gl_FragCoord.xy,max(uFrame,0.)),N2=fract(N1*7.13+h21(gl_FragCoord.xy)); float sr=min(R*uP[1][1]*.5/max(z,.3),.22),vis=0.; vec3 X=normalize(uRight),Y=normalize(uUp);
-  for(int s=0;s<2;s++){ float ph=(float(s)+N1)*1.5708; vec2 om=vec2(cos(ph),sin(ph)); vec3 D=X*om.x+Y*om.y,oD=D-V*dot(D,V),ax=normalize(cross(oD,V)),pn=n-ax*dot(n,ax); float ln=length(pn)+1e-5,cn=clamp(dot(pn,V)/ln,-1.,1.),an=sign(dot(oD,pn))*acos(cn); vec2 hz=vec2(cos(an+1.5708),cos(an-1.5708));
-    for(int k=0;k<4;k++){ float t=(float(k)+.15+.85*N2)/4.; t=t*t*sr+1.2*e.y; vec2 of=vec2(om.x*uRes.y/uRes.x,om.y)*t; vec3 A=pos(q+of)-p,B=pos(q-of)-p; float la=length(A)+1e-4,lb=length(B)+1e-4; hz.x=max(hz.x,mix(cos(an+1.5708),dot(A,V)/la,clamp(2.-2.*la/R,0.,1.))); hz.y=max(hz.y,mix(cos(an-1.5708),dot(B,V)/lb,clamp(2.-2.*lb/R,0.,1.))); }
-    float h1=an+min(acos(clamp(hz.x,-1.,1.))-an,1.5708),h2=an+max(-acos(clamp(hz.y,-1.,1.))-an,-1.5708); vis+=ln*(cn+2.*h1*sin(an)-cos(2.*h1-an)+cn+2.*h2*sin(an)-cos(2.*h2-an))*.25; }
-  float ao=pow(clamp(vis*.5+.03,0.,1.),1.35),touch=1.;
+  const float R=1.4; float N1=ign(gl_FragCoord.xy,max(uFrame,0.)),N2=fract(N1*7.13+h21(gl_FragCoord.xy)),sr=min(R*uP[1][1]*.5/max(z,.3),.22),ph=N1*PI; vec2 om=vec2(cos(ph),sin(ph));
+  vec3 D=normalize(uRight)*om.x+normalize(uUp)*om.y,oD=D-V*dot(D,V),ax=normalize(cross(oD,V)),pn=n-ax*dot(n,ax); float ln=length(pn)+1e-5,cn=clamp(dot(pn,V)/ln,-1.,1.),sd=sign(dot(oD,pn)),an=sd*acos(cn),sn=sd*sqrt(1.-cn*cn); vec2 hz=vec2(-sn,sn),st=vec2(om.x*uRes.y/uRes.x,om.y);
+  for(int k=0;k<5;k++){ float t=(float(k)+.15+.85*N2)/5.; t=t*t*sr+1.2*e.y; vec3 A=pos(q+st*t)-p,B=pos(q-st*t)-p; float la=length(A)+1e-4,lb=length(B)+1e-4; hz=max(hz,mix(vec2(-sn,sn),vec2(dot(A,V)/la,dot(B,V)/lb),clamp(2.-2.*vec2(la,lb)/R,0.,1.))); }
+  float h1=min(acos(clamp(hz.x,-1.,1.))-an,1.5708)+an,h2=max(-acos(clamp(hz.y,-1.,1.))-an,-1.5708)+an,vis=ln*(2.*(cn+(h1+h2)*sn)-cos(2.*h1-an)-cos(2.*h2-an))*.25;
+  float touch=1.;      // one line alone may see more than all there is: only the average of many is cut off at that, in FS_BLUR
   if(uTouch>0.&&z<45.){ vec3 w=uCam+p,L=vec3(0.),sum=L; float all=lum(mix(uPal[9].rgb,uPal[8].rgb,n.y*.5+.5)),top=0.;
     float nl=dot(n,uSun); if(uSunCol.g>.01&&nl>0.){ float v=1.; for(int c=0;c<3;c++){ vec3 t=(uSh[c]*vec4(w+n*.06*float(1+c*2),1.)).xyz*.5+.5; vec2 f=abs(t.xy-.5); if(max(f.x,f.y)<.48&&t.z<1.){ v=texture(uShadow,vec4(t.xy,float(c),t.z-.0006)); break; } } top=lum(uSunCol)*nl*v; all+=top; L=uSun; }
-    else if(uGridP.w>.5){ ivec2 c=ivec2(floor((w.xz-uGridP.xy)*uGridP.z)); if(min(c.x,c.y)>=0&&max(c.x,c.y)<96) for(int k=0;k<8;k++){ uint i=texelFetch(uLIdx,ivec2(c.x*6+(k>>2),c.y),0)[k&3]; if(i==0u) break; vec4 A=texelFetch(uLDat,ivec2(0,int(i)-1),0),B=texelFetch(uLDat,ivec2(1,int(i)-1),0); vec3 l=A.xyz-w; float d2=dot(l,l),t=1.-d2*A.w; if(t<=0.) continue; l*=inversesqrt(d2+1e-4); float v=t*t/(1.+d2*A.w*7.)*max(dot(n,l),0.)*lum(B.rgb); if(B.w>0.) v*=smoothstep(0.,.45,(-dot(l,texelFetch(uLDat,ivec2(2,int(i)-1),0).xyz)-B.w)/(1.-B.w)); all+=v; sum+=l*v; if(v>top){ top=v; L=l; } } }
+    else if(uGridP.w>.5){ ivec2 c=ivec2(floor((w.xz-uGridP.xy)*uGridP.z)); if(min(c.x,c.y)>=0&&max(c.x,c.y)<96) { uvec4 four=texelFetch(uLIdx,ivec2(c.x*6,c.y),0); for(int k=1;k<9;k++){ if((k&3)==0) four=texelFetch(uLIdx,ivec2(c.x*6+(k>>2),c.y),0); uint i=four[k&3]; if(i==0u) break; i&=1023u; vec4 A=lampRow(0,int(i)-1); vec3 l=A.xyz-w; float d2=dot(l,l),t=1.-d2*A.w,nl=dot(n,l); if(t<=0.||nl<=0.) continue; vec4 B=lampRow(1,int(i)-1); float r=inversesqrt(d2+1e-4),v=t*t/(1.+d2*A.w*7.)*nl*r*lum(B.rgb); l*=r; if(B.w>0.) v*=smoothstep(0.,.45,(-dot(l,lampRow(2,int(i)-1).xyz)-B.w)/(1.-B.w)); all+=v; sum+=l*v; if(v>top){ top=v; L=l; } } } }
     float share=top/max(all,1e-5); if(uIndoor>.5){ float many=length(sum)/max(all,1e-5)*.80*smoothstep(.45,.85,n.y); if(share<many){ share=many; L=normalize(sum+n*1e-4); } }      // many tubes of one strength: towards the middle of them, for what lies flat
-    if(share>.08){ float len=.10+min(z*.035,.55),j=N2; vec3 o0=w+n*(.004+z*.0016); for(int i=0;i<9;i++){ float t=(float(i)+j)/9.; vec4 h=uVP*vec4(o0+L*(t*t*len+.004),1.); vec2 u=h.xy/h.w*.5+.5; if(h.w<.1||min(u.x,u.y)<0.||max(u.x,u.y)>1.) break; float dz=h.w-textureLod(uZ,u,0.).r; if(dz>.004+z*.0025&&dz<.10+len*.6){ touch=1.-share*.85*(1.-t*t)*smoothstep(45.,30.,z); break; } } } }
-  o=vec4(mix(ao,1.,smoothstep(70.,140.,z)),z/120.,touch,1.); }
+    if(share>.08){ float len=.10+min(z*.035,.55),j=N2; vec4 h0=uVP*vec4(w+n*(.004+z*.0016)+L*.004,1.),hd=uVP*vec4(L*len,0.); for(int i=0;i<9;i++){ float t=(float(i)+j)/9.; vec4 h=h0+hd*(t*t); vec2 u=h.xy/h.w*.5+.5; if(h.w<.1||min(u.x,u.y)<0.||max(u.x,u.y)>1.) break; float dz=h.w-textureLod(uZ,u,0.).r; if(dz>.004+z*.0025&&dz<.10+len*.6){ touch=1.-share*.85*(1.-t*t)*smoothstep(45.,30.,z); break; } } } }
+  o=vec4(vis,z/120.,touch,1.); }
 )GLSL";
 static const char *FS_BLUR = R"GLSL(
 in vec2 q; out vec4 o; uniform sampler2D uTex,uZ; uniform vec3 uSunS;
 float rays(vec2 u){ vec2 d=uSunS.xy-u; float g=0.,jt=h21(gl_FragCoord.xy); for(int i=0;i<16;i++){ vec2 v=u+d*(float(i)+jt)/16.*.85; if(v.x<0.||v.y<0.||v.x>=1.||v.y>=1.) break; g+=step(3000.,texture(uZ,v).r)*(1.-float(i)/21.); } vec2 a=d*vec2(uRes.x/uRes.y,1.); return g/16.*exp(-dot(a,a)*2.2); }      // open sky between this pixel and the sun
-void main(){ vec2 e=1./uRes,s=vec2(0.); float z=texture(uTex,q).g,w=1e-4; for(int y=-2;y<2;y++)for(int x=-2;x<2;x++){ vec3 t=texture(uTex,q+(vec2(x,y)+.5)*e).rgb; float k=.02+max(0.,1.-abs(t.g-z)/(.004+z*.06)); s+=t.rb*k; w+=k; } o=vec4(s.x/w,uSunS.z>0.?rays(q):0.,s.y/w,1.); }
+void main(){ vec2 e=1./uRes,s=vec2(0.); float z=texture(uTex,q).g,w=1e-4; for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){ vec3 t=texture(uTex,q+vec2(x,y)*1.5*e).rgb; float k=(.02+max(0.,1.-abs(t.g-z)/(.004+z*.06)))*(x==0?.67:1.)*(y==0?.67:1.); s+=t.rb*k; w+=k; } o=vec4(mix(pow(clamp(s.x/w+.03,0.,1.),1.35),1.,smoothstep(.58,1.17,z)),uSunS.z>0.?rays(q):0.,s.y/w,1.); }
 )GLSL";
 // Where each pixel was a picture ago, in units of the screen. What did not say so itself stands still, and only the camera moved.
 static const char *VEL_GLSL = R"GLSL(
 uniform sampler2D uVel,uDepth; uniform mat4 uRe; uniform vec3 uJit; uniform vec2 uLin;
-vec2 velAt(ivec2 p,float d){ vec2 v=texelFetch(uVel,p,0).rg; if(v.x>8.){ vec2 u=(vec2(p)+.5)/vec2(textureSize(uVel,0))-uJit.xy; vec4 h=uRe*vec4(u*2.-1.,d*2.-1.,1.); v=h.w>0.?u-(h.xy/h.w*.5+.5):vec2(0.); } return v; }
+vec2 velOf(vec2 v,ivec2 p,float d){ if(v.x>8.){ vec2 u=(vec2(p)+.5)/vec2(textureSize(uVel,0))-uJit.xy; vec4 h=uRe*vec4(u*2.-1.,d*2.-1.,1.); v=h.w>0.?u-(h.xy/h.w*.5+.5):vec2(0.); } return v; }
+vec2 velAt(ivec2 p,float d){ return velOf(texelFetch(uVel,p,0).rg,p,d); }
 float zOf(float d){ return uLin.y/(d*2.-1.+uLin.x); }
+uniform sampler2D uReach; uniform float uHand,uShut; uniform vec2 uOut;
+// Motion blur at q of the smoothed picture t, whose alpha is the distance: a gather along the longest way that anything around here came. c, z: what t holds at q. j: a number for this pixel.
+// Gives back how long the way is, in pixels; 0: nothing moves, c stays.
+float smeared(sampler2D t,vec2 q,float z0,float j,inout vec3 c){ vec2 S=vec2(textureSize(uVel,0)); ivec2 ts=textureSize(uReach,0),sz=ivec2(S)-1,to=textureSize(t,0); vec2 v=texelFetch(uReach,clamp(ivec2(q*S/20.+(vec2(j,fract(j*7.7))-.5)*.6),ivec2(0),ts-1),0).rg*uShut; float L=length(v*uOut); if(L<1.2||z0<uHand) return 0.; if(L>.05*uOut.y){ v*=.05*uOut.y/L; L=.05*uOut.y; }
+  float l0=max(length(velAt(clamp(ivec2((q+uJit.xy)*S),ivec2(0),sz),(uLin.y/z0-uLin.x)*.5+.5)*uShut*uOut),.5)*.5,w=1./max(l0,1.); c*=w;
+  for(int i=0;i<8;i++){ float k=(float(i)+j)/8.-.5; vec2 u=q+v*k; if(min(u.x,u.y)<0.||max(u.x,u.y)>=1.) continue; float z=abs(texelFetch(t,ivec2(u*vec2(to)),0).a); if(z<uHand) continue; vec3 s=textureLod(t,u,0.).rgb; float l=max(length(velAt(clamp(ivec2((u+uJit.xy)*S),ivec2(0),sz),(uLin.y/z-uLin.x)*.5+.5)*uShut*uOut),.5)*.5,r=abs(k)*L,sp=.04*min(z0,z)+.05,f=clamp(1.-(z-z0)/sp,0.,1.),bk=clamp(1.-(z0-z)/sp,0.,1.);
+    k=f*clamp(1.-r/l+.3,0.,1.)/max(l,1.)+bk*clamp(1.-r/l0+.3,0.,1.)/max(l0,1.)+step(r,l)*step(r,l0)/max(min(l,l0),1.); c+=min(s,vec3(24.))*k; w+=k; }
+  c/=w; return L; }
 )GLSL";
 // Smoothing over time, at the size of the window whatever the size of the scene. Every picture is shifted by a part of a pixel; this gathers them, follows what
-// moves, and drops from the past whatever the neighbourhood of a pixel cannot explain.
+// moves, and drops from the past whatever the neighbourhood of a pixel cannot explain. uTex comes squeezed (FS_COMP), so that one glint does not outweigh its neighbours.
 static const char *FS_TAA = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uTex,uHist,uNrm; uniform vec2 uOut; uniform float uFresh;
-vec3 yc(vec3 c){ c/=1.+lum(c)*uExp; return vec3(dot(c,vec3(.25,.5,.25)),dot(c,vec3(.5,0.,-.5)),dot(c,vec3(-.25,.5,-.25))); }
+in vec2 q; out vec4 o; uniform sampler2D uTex,uHist,uNrm; uniform float uFresh;
+vec3 yc(vec3 c){ float t=(c.r+c.b)*.25,g=c.g*.5; return vec3(t+g,(c.r-c.b)*.5,g-t); }
 vec3 cy(vec3 y){ float t=y.x-y.z; vec3 c=max(vec3(t+y.y,y.x+y.z,t-y.y),0.); return c/max(1.-lum(c)*uExp,.015); }
 vec4 past(vec2 u){ vec2 p=u*uOut,c=floor(p-.5)+.5,f=p-c,w0=f*(-.5+f*(1.-.5*f)),w1=1.+f*f*(-2.5+1.5*f),w2=f*(.5+f*(2.-1.5*f)),w3=f*f*(-.5+.5*f),w12=w1+w2; vec2 a=(c-1.)/uOut,b=(c+w2/w12)/uOut,d=(c+2.)/uOut;
   vec4 s=textureLod(uHist,b,0.); float z=s.a; s=vec4(s.rgb,1.)*(w12.x*w12.y); s+=vec4(textureLod(uHist,vec2(a.x,b.y),0.).rgb,1.)*(w0.x*w12.y)+vec4(textureLod(uHist,vec2(d.x,b.y),0.).rgb,1.)*(w3.x*w12.y)+vec4(textureLod(uHist,vec2(b.x,a.y),0.).rgb,1.)*(w12.x*w0.y)+vec4(textureLod(uHist,vec2(b.x,d.y),0.).rgb,1.)*(w12.x*w3.y); return vec4(max(s.rgb/s.a,0.),z); }
-void main(){ ivec2 sz=textureSize(uTex,0); vec2 s=(q+uJit.xy)*vec2(sz); ivec2 b=ivec2(floor(s)),dp=b; vec3 m1=vec3(0.),m2=m1,acc=m1,lo=vec3(1e9),hi=-lo; float wa=0.,wm=0.,dn=2.,up=max(1.,uOut.y/float(sz.y)),re=0.;
-  for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){ ivec2 i=b+ivec2(x,y),p=clamp(i,ivec2(0),sz-1); vec3 c=yc(texelFetch(uTex,p,0).rgb); vec2 d=(vec2(i)+.5-s)*up; float w=exp(-2.29*dot(d,d)),z=texelFetch(uDepth,p,0).r; acc+=c*w; wa+=w; wm=max(wm,w); m1+=c; m2+=c*c; lo=min(lo,c); hi=max(hi,c); if(z<dn){ dn=z; dp=p; } }
-  vec3 cur=acc/max(wa,1e-5); float z=zOf(dn); if(uFresh>.5){ o=vec4(cy(cur),z); return; }
-  re=texelFetch(uNrm,clamp(b,ivec2(0),sz-1),0).a; vec2 v=velAt(dp,dn),h=q-v; float mv=length(v*uOut),a; vec2 uv=(vec2(dp)+.5)/vec2(sz)-uJit.xy; vec4 cm=uRe*vec4(uv*2.-1.,dn*2.-1.,1.); float ob=smoothstep(.2,1.5,length((v-uv+cm.xy/cm.w*.5+.5)*uOut));      // ob: it moves by itself, bends and turns, and the past is worth less
+void main(){ ivec2 sz=textureSize(uTex,0),top=sz-1; vec2 s=(q+uJit.xy)*vec2(sz),e=1./vec2(sz); ivec2 b=ivec2(floor(s)),dp; vec3 m1=vec3(0.),m2=m1,acc=m1,lo=vec3(1e9),hi=-lo; float wa=0.,wm=0.,up=max(1.,uOut.y*e.y),re=0.;
+  vec2 f=(fract(s)-.5)*up; vec3 wx=vec3(-up,0.,up)-f.x,wy=vec3(-up,0.,up)-f.y; wx=exp(-2.29*wx*wx); wy=exp(-2.29*wy*wy);
+  for(int y=0;y<3;y++)for(int x=0;x<3;x++){ vec3 c=yc(texelFetch(uTex,clamp(b+ivec2(x,y)-1,ivec2(0),top),0).rgb); float w=wx[x]*wy[y]; acc+=c*w; wa+=w; wm=max(wm,w); m1+=c; m2+=c*c; lo=min(lo,c); hi=max(hi,c); }
+  vec4 A=textureGather(uDepth,vec2(b)*e),B=textureGather(uDepth,vec2(b+ivec2(1,0))*e),C=textureGather(uDepth,vec2(b+ivec2(0,1))*e),D=textureGather(uDepth,vec2(b+1)*e);      // the nearest of the nine says how this place moves
+  vec3 n=vec3(-1.,-1.,A.w); if(A.z<n.z) n=vec3(0.,-1.,A.z); if(B.z<n.z) n=vec3(1.,-1.,B.z); if(A.x<n.z) n=vec3(-1.,0.,A.x); if(A.y<n.z) n=vec3(0.,0.,A.y); if(B.y<n.z) n=vec3(1.,0.,B.y); if(C.x<n.z) n=vec3(-1.,1.,C.x); if(C.y<n.z) n=vec3(0.,1.,C.y); if(D.y<n.z) n=vec3(1.,1.,D.y);
+  float dn=n.z,z=zOf(dn); dp=clamp(b+ivec2(n.xy),ivec2(0),top); vec3 cur=acc/max(wa,1e-5); if(uFresh>.5){ o=vec4(cy(cur),z); return; }
+  re=texelFetch(uNrm,clamp(b,ivec2(0),top),0).a; vec2 uv=(vec2(dp)+.5)*e-uJit.xy,v=texelFetch(uVel,dp,0).rg; vec4 cm=uRe*vec4(uv*2.-1.,dn*2.-1.,1.); vec2 cv=uv-(cm.xy/cm.w*.5+.5); if(v.x>8.) v=cm.w>0.?cv:vec2(0.); vec2 h=q-v; float mv=length(v*uOut),a,ob=smoothstep(.2,1.5,length((v-cv)*uOut));      // ob: it moves by itself, bends and turns, and the past is worth less
   if(min(h.x,h.y)<0.||max(h.x,h.y)>1.){ o=vec4(cy(cur),z); return; }
-  vec4 H=past(h); float left=step(H.a,-1e-3)*(1.-smoothstep(.05,.4,ob)),zs=ob>.5?-z:z; H.a=abs(H.a); vec3 old=yc(H.rgb); m1/=9.; vec3 sg=sqrt(max(m2/9.-m1*m1,0.)); float still=(1.-smoothstep(.05,.6,mv))*(1.-ob),lost=smoothstep(.10,.22,(z-H.a)/z-.04)*step(1e-3,H.a); lost=max(lost,left);      // the depth is kept with a minus for what moved by itself: where such a thing has just left the ground behind it, nothing of it may stay, however close it was
+  vec4 H=mv<.004?texelFetch(uHist,ivec2(gl_FragCoord.xy),0):past(h); float left=step(H.a,-1e-3)*(1.-smoothstep(.05,.4,ob)),zs=ob>.5?-z:z; H.a=abs(H.a); vec3 old=yc(H.rgb/(1.+lum(H.rgb)*uExp)); m1/=9.; vec3 sg=sqrt(max(m2/9.-m1*m1,0.)); float still=(1.-smoothstep(.05,.6,mv))*(1.-ob),lost=smoothstep(.10,.22,(z-H.a)/z-.04)*step(1e-3,H.a); lost=max(lost,left);      // the depth is kept with a minus for what moved by itself: where such a thing has just left the ground behind it, nothing of it may stay, however close it was
   float gm=mix(mix(mix(1.5,1.,smoothstep(1.,16.,mv)),.75,ob),.6,lost); vec3 bl=max(m1-sg*gm,lo),bh=min(m1+sg*gm,hi),mid=(bl+bh)*.5,ex=(bh-bl)*.5+1e-4,of=old-mid,un=abs(of/ex); float far_=max(un.x,max(un.y,un.z)); vec3 cl=far_>1.?mid+of/far_:old; old=mix(cl,old,still*(1.-lost)*.55*(1.-re));      // a wire that this picture missed is still there in the last one
   float df=abs(cur.x-old.x)/max(max(cur.x,old.x),.12),k=1.-df; a=mix(.13,.045,k*k); a=mix(a,max(a,.10),smoothstep(2.,24.,mv)); a*=mix(1.,wm,min((up-1.)*4.,1.)); a=max(a,max(ob*.22,max(lost*.40,max(re*.75,left*.9)))); cur=mix(cur,m1,left*.5);
   o=vec4(cy(mix(old,cur,a)),zs); if(any(isnan(o))) o=vec4(cy(cur),z); }
 )GLSL";
-// Motion blur: the longest way anything went within each tile, then in the tiles around it, then a gather along it.
+// Motion blur: the longest way anything went within each tile, then in the tiles around it. The gather along it is smeared() above; FS_BLURM is for pictures out of focus or on tape, else FS_POST does it.
 static const char *FS_TILE = R"GLSL(
-out vec4 o; uniform float uHand; void main(){ ivec2 sz=textureSize(uVel,0),t=ivec2(gl_FragCoord.xy)*20; vec2 m=vec2(0.); float l=0.; for(int y=0;y<4;y++)for(int x=0;x<4;x++){ ivec2 p=min(t+ivec2(x,y)*5+2,sz-1); float d=texelFetch(uDepth,p,0).r; if(zOf(d)<uHand) continue; vec2 v=velAt(p,d); float k=dot(v,v); if(k>l){ l=k; m=v; } } o=vec4(m,0.,1.); }
+out vec4 o; void main(){ ivec2 sz=textureSize(uVel,0),t=ivec2(gl_FragCoord.xy)*20; vec2 m=vec2(0.),v[16]; float l=0.,d[16]; for(int i=0;i<16;i++){ ivec2 p=min(t+ivec2(i&3,i>>2)*5+2,sz-1); d[i]=texelFetch(uDepth,p,0).r; v[i]=texelFetch(uVel,p,0).rg; }      // all reads first, so that none waits for another
+  for(int i=0;i<16;i++){ vec2 w=velOf(v[i],min(t+ivec2(i&3,i>>2)*5+2,sz-1),d[i]); float k=zOf(d[i])<uHand?0.:dot(w,w); if(k>l){ l=k; m=w; } } o=vec4(m,0.,1.); }
 )GLSL";
 static const char *FS_REACH = R"GLSL(
 out vec4 o; uniform sampler2D uTex; void main(){ ivec2 c=ivec2(gl_FragCoord.xy),sz=textureSize(uTex,0); vec2 m=vec2(0.); float l=0.; for(int y=-1;y<=1;y++)for(int x=-1;x<=1;x++){ vec2 v=texelFetch(uTex,clamp(c+ivec2(x,y),ivec2(0),sz-1),0).rg; float k=dot(v,v); if(k>l){ l=k; m=v; } } o=vec4(m,0.,1.); }
 )GLSL";
 static const char *FS_BLURM = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uTex,uAO; uniform float uHand,uShut,uFrame; uniform vec2 uOut;
-void main(){ vec3 c0=textureLod(uTex,q,0.).rgb; float j=ign(gl_FragCoord.xy,uFrame); vec2 ts=vec2(textureSize(uAO,0)); vec2 v=texelFetch(uAO,clamp(ivec2(q*vec2(textureSize(uVel,0))/20.+(vec2(j,fract(j*7.7))-.5)*.6),ivec2(0),ivec2(ts)-1),0).rg*uShut; float L=length(v*uOut); o=vec4(c0,1.); if(L<1.2) return; if(L>.05*uOut.y){ v*=.05*uOut.y/L; L=.05*uOut.y; }
-  ivec2 sz=textureSize(uDepth,0); vec2 S=vec2(sz); ivec2 p0=clamp(ivec2((q+uJit.xy)*S),ivec2(0),sz-1); float d0=texelFetch(uDepth,p0,0).r,z0=zOf(d0); if(z0<uHand) return; float l0=max(length(velAt(p0,d0)*uShut*uOut),.5)*.5,w=1./max(l0,1.); vec3 c=c0*w;
-  for(int i=0;i<8;i++){ float t=(float(i)+j)/8.-.5; vec2 u=q+v*t; if(min(u.x,u.y)<0.||max(u.x,u.y)>1.) continue; ivec2 p=clamp(ivec2((u+uJit.xy)*S),ivec2(0),sz-1); float d=texelFetch(uDepth,p,0).r,z=zOf(d); if(z<uHand) continue; float l=max(length(velAt(p,d)*uShut*uOut),.5)*.5,r=abs(t)*L,sp=.04*min(z0,z)+.05,f=clamp(1.-(z-z0)/sp,0.,1.),bk=clamp(1.-(z0-z)/sp,0.,1.);
-    float k=f*clamp(1.-r/l+.3,0.,1.)/max(l,1.)+bk*clamp(1.-r/l0+.3,0.,1.)/max(l0,1.)+step(r,l)*step(r,l0)/max(min(l,l0),1.); c+=min(textureLod(uTex,u,0.).rgb,vec3(24.))*k; w+=k; }
-  o=vec4(c/w,1.); }
+in vec2 q; out vec4 o; uniform sampler2D uTex; uniform float uFrame; void main(){ vec4 s=textureLod(uTex,q,0.); vec3 c=s.rgb; smeared(uTex,q,abs(s.a),ign(gl_FragCoord.xy,uFrame),c); o=vec4(c,1.); }
 )GLSL";
-// Bloom: thirteen taps down, a small tent up, and no threshold: every light spreads a little, as it does in a lens.
+// Bloom: nine taps down over six by six pixels, a small tent up, and no threshold: every light spreads a little, as it does in a lens.
 static const char *FS_DOWN = R"GLSL(
 in vec2 q; out vec4 o; uniform sampler2D uTex; uniform float uFirst; vec3 T(vec2 u){ return min(textureLod(uTex,u,0.).rgb,vec3(48.)); }
-void main(){ vec2 e=1./vec2(textureSize(uTex,0)); vec3 a=T(q+e*vec2(-2,-2)),b=T(q+e*vec2(0,-2)),c=T(q+e*vec2(2,-2)),d=T(q+e*vec2(-2,0)),m=T(q),f=T(q+e*vec2(2,0)),g=T(q+e*vec2(-2,2)),h=T(q+e*vec2(0,2)),i=T(q+e*vec2(2,2)),j=T(q-e),k=T(q+e*vec2(1,-1)),l=T(q+e*vec2(-1,1)),n=T(q+e);
-  vec3 g0=(j+k+l+n)*.25,g1=(a+b+d+m)*.25,g2=(b+c+m+f)*.25,g3=(d+m+g+h)*.25,g4=(m+f+h+i)*.25; vec4 w=vec4(1.); float w0=1.; if(uFirst>.5){ w0=1./(1.+lum(g0)*uExp*.35); w=1./(1.+vec4(lum(g1),lum(g2),lum(g3),lum(g4))*uExp*.35); }      // one glint must not flash up as a disc
-  o=vec4((g0*w0*.5+(g1*w.x+g2*w.y+g3*w.z+g4*w.w)*.125)/(w0*.5+dot(w,vec4(.125))),1.); }
+void main(){ vec2 e=(uFirst>.5?2.:1.75)/vec2(textureSize(uTex,0)); vec3 s=vec3(0.); float sum=0.; for(int y=-1;y<2;y++)for(int x=-1;x<2;x++){ vec3 c=T(q+e*vec2(x,y)); float w=(x==0?2.:1.)*(y==0?2.:1.); if(uFirst>.5) w/=1.+lum(c)*uExp*.35; s+=c*w; sum+=w; }      // one glint must not flash up as a disc
+  o=vec4(s/sum,1.); }
 )GLSL";
+// All that is smaller goes up in one pass, each through a smooth cubic, and is added to the largest.
 static const char *FS_UP = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uTex; uniform float uK; void main(){ vec2 e=1./vec2(textureSize(uTex,0)); vec3 c=texture(uTex,q).rgb*4.; c+=(texture(uTex,q+vec2(e.x,0)).rgb+texture(uTex,q-vec2(e.x,0)).rgb+texture(uTex,q+vec2(0,e.y)).rgb+texture(uTex,q-vec2(0,e.y)).rgb)*2.; c+=texture(uTex,q+e).rgb+texture(uTex,q-e).rgb+texture(uTex,q+vec2(e.x,-e.y)).rgb+texture(uTex,q+vec2(-e.x,e.y)).rgb; o=vec4(c/16.*uK,1.); }
+in vec2 q; out vec4 o; uniform sampler2D uTex,uBloom,uNrm,uHist;
+vec3 up(sampler2D t){ vec2 z=vec2(textureSize(t,0)),p=q*z-.5,f=fract(p),g=f*f,h=g*f,w0=(1.-3.*(f-g)-h)/6.,w1=(4.-6.*g+3.*h)/6.,w3=h/6.,w2=1.-w0-w1-w3,a=w0+w1,b=w2+w3,u=(p-f-.5+w1/a)/z,v=(p-f+1.5+w3/b)/z;
+  return (texture(t,u).rgb*a.x+texture(t,vec2(v.x,u.y)).rgb*b.x)*a.y+(texture(t,vec2(u.x,v.y)).rgb*a.x+texture(t,v).rgb*b.x)*b.y; }
+void main(){ o=vec4((up(uTex)+.9*up(uBloom)+.81*up(uNrm)+.729*up(uHist))*.4263,1.); }
 )GLSL";
 static const char *FS_POST = R"GLSL(
-in vec2 q; out vec4 o; uniform sampler2D uTex,uBloom,uAO,uZ,uMeter,uDepth; uniform vec3 uSunS,uJit; uniform float uVhs,uDof,uFocus,uFade,uSat,uNear,uFar,uHeadroom,uSharp,uTone,uFilm;
+in vec2 q; flat in float vEye; out vec4 o; uniform sampler2D uTex,uBloom,uAO,uZ; uniform vec3 uSunS; uniform float uVhs,uDof,uFocus,uFade,uSat,uNear,uFar,uHeadroom,uSharp,uTone,uFilm,uFrame;
 float lin(vec2 u){ ivec2 sz=textureSize(uDepth,0); float z=texelFetch(uDepth,clamp(ivec2((u+uJit.xy)*vec2(sz)),ivec2(0),sz-1),0).r*2.-1.; return 2.*uNear*uFar/(uFar+uNear-z*(uFar-uNear)); }
 vec3 scene(vec2 u){ return textureLod(uTex,u,0.).rgb; }
-vec3 crisp(vec2 u){      // contrast adaptive sharpening that cannot overshoot its neighbours
-  vec3 c=scene(u); if(uSharp<=0.) return c; vec2 e=1./vec2(textureSize(uTex,0)); vec3 a=scene(u+vec2(e.x,0.)),b=scene(u-vec2(e.x,0.)),d=scene(u+vec2(0.,e.y)),f=scene(u-vec2(0.,e.y)); vec4 l=vec4(lum(a),lum(b),lum(d),lum(f))*uExp; l=l/(1.+l); float m=lum(c)*uExp; m=m/(1.+m); float lo=min(m,min(min(l.x,l.y),min(l.z,l.w))),hi=max(m,max(max(l.x,l.y),max(l.z,l.w)));
-  float k=clamp(min(lo,1.-hi)/max(hi,1e-3),0.,1.),w=-uSharp*sqrt(k)*.2,t=(m+(l.x+l.y+l.z+l.w)*w)/(1.+4.*w); t=clamp(t,lo,hi); return c*clamp((t/max(1.-t,.02))/max(m/max(1.-m,.02),1e-4),.6,1.6); }
+vec3 right_,left_,over_,under_;      // the neighbours that keen() has read
+float keen(vec2 u,vec3 c){      // contrast adaptive sharpening that cannot overshoot its neighbours: what to multiply c with
+  if(uSharp<=0.) return 1.; vec2 e=1./vec2(textureSize(uTex,0)); right_=scene(u+vec2(e.x,0.)),left_=scene(u-vec2(e.x,0.)),over_=scene(u+vec2(0.,e.y)),under_=scene(u-vec2(0.,e.y)); vec4 l=vec4(lum(right_),lum(left_),lum(over_),lum(under_))*uExp; l=l/(1.+l); float m=lum(c)*uExp; m=m/(1.+m); float lo=min(m,min(min(l.x,l.y),min(l.z,l.w))),hi=max(m,max(max(l.x,l.y),max(l.z,l.w)));
+  float k=clamp(min(lo,1.-hi)/max(hi,1e-3),0.,1.),w=-uSharp*sqrt(k)*.2,t=(m+(l.x+l.y+l.z+l.w)*w)/(1.+4.*w); t=clamp(t,lo,hi); return clamp((t/max(1.-t,.02))/max(m/max(1.-m,.02),1e-4),.6,1.6); }
 vec3 aces(vec3 x){ return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.); }
 // Film: channels leak into each other before the curve, so that a light too bright for the screen goes towards white instead of a flat primary.
 vec3 film(vec3 x){ const mat3 I=mat3(.8566,.1373,.1119,.0951,.7612,.0768,.0483,.1015,.8113),O=mat3(1.1271,-.1413,-.1413,-.1107,1.1578,-.1107,-.0165,-.0165,1.2519); vec3 y=clamp(O*aces(I*x),0.,1.);
-  float h=max(x.r,max(x.g,x.b)),l=min(x.r,min(x.g,x.b)),a=max(y.r,max(y.g,y.b)),b=min(y.r,min(y.g,y.b)); vec3 own=uIndoor>.5?b+(a-b)*(x-l)/max(h-l,1e-4):aces(x); return mix(y,own,.8*step(1e-4,h-l)*(1.-smoothstep(1.2,7.,h))); }      // the leak turns red into orange, so what is not a light keeps its own hue. Up in the city it takes the curve without the leak, for which paint and skin were mixed: strictly its own hue makes yellow cabs orange
+  float h=max(x.r,max(x.g,x.b)),l=min(x.r,min(x.g,x.b)),a=max(y.r,max(y.g,y.b)),b=min(y.r,min(y.g,y.b)); vec3 own; if(uIndoor>.5) own=b+(a-b)*(x-l)/max(h-l,1e-4); else own=aces(x); return mix(y,own,.8*step(1e-4,h-l)*(1.-smoothstep(1.2,7.,h))); }      // the leak turns red into orange, so what is not a light keeps its own hue. Up in the city it takes the curve without the leak, for which paint and skin were mixed: strictly its own hue makes yellow cabs orange
 void main(){ vec2 u=q; float t=uTime;
   if(uVhs>.01){ vec2 c=u-.5; float r2=dot(c*vec2(uRes.x/uRes.y,1.),c*vec2(uRes.x/uRes.y,1.)); u=.5+c*(1.-.15*uVhs+.13*uVhs*r2); float ln=floor(u.y*240.); u.x+=(h21(vec2(ln,floor(t*30.)))-.5)*.0012*uVhs; float tr=smoothstep(.03,.0,abs(fract(u.y*.4+t*.09)-.5)); u.x+=tr*(h21(vec2(ln,floor(t*24.)))-.35)*.0035*uVhs; }
-  vec3 c;
-  if(uDof>.01){ float z=lin(u),coc=clamp((z-uFocus)/z*uDof,-1.,1.); float mr=.012; vec3 s=vec3(0); float w=0.; float ph=h21(gl_FragCoord.xy)*6.28; for(int i=0;i<36;i++){ float r=sqrt((float(i)+.5)/36.),a=float(i)*2.39996+ph; vec2 v=u+vec2(cos(a)*uRes.y/uRes.x,sin(a))*r*mr; float zz=texture(uZ,v).r; float cc=clamp((zz-uFocus)/zz*uDof,-1.,1.); if(zz>z+.3) cc=min(abs(cc),abs(coc)); float k=smoothstep(r-.15,r+.15,abs(cc))+.004; s+=min(scene(v),vec3(12.))*k; w+=k; } c=s/w; c=mix(crisp(u),c,smoothstep(.02,.10,max(abs(coc),.0)+.02)); }
-  else c=crisp(u);
-  vec2 ce=(q-.5)*dot(q-.5,q-.5)*.0032*uSharp; if(uVhs<.01&&uSharp*uFilm>0.){ c.r*=clamp(scene(u-ce).r/max(scene(u).r,1e-4),.5,2.); c.b*=clamp(scene(u+ce).b/max(scene(u).b,1e-4),.5,2.); }      // a trace of colour at the rim, as any lens has
+  vec4 mid_=textureLod(uTex,u,0.); vec3 c=mid_.rgb; float way=0.;
+  if(uDof>.01){ float z=lin(u),coc=clamp((z-uFocus)/z*uDof,-1.,1.); float mr=.012; vec3 s=vec3(0); float w=0.; float ph=h21(gl_FragCoord.xy)*6.28; for(int i=0;i<36;i++){ float r=sqrt((float(i)+.5)/36.),a=float(i)*2.39996+ph; vec2 v=u+vec2(cos(a)*uRes.y/uRes.x,sin(a))*r*mr; float zz=texture(uZ,v).r; float cc=clamp((zz-uFocus)/zz*uDof,-1.,1.); if(zz>z+.3) cc=min(abs(cc),abs(coc)); float k=smoothstep(r-.15,r+.15,abs(cc))+.004; s+=min(scene(v),vec3(12.))*k; w+=k; } c=mix(mid_.rgb*keen(u,mid_.rgb),s/w,smoothstep(.02,.10,max(abs(coc),.0)+.02)); }
+  else { if(uShut>0.) way=smeared(uTex,u,abs(mid_.a),ign(gl_FragCoord.xy,uFrame),c); if(way<5.) c*=mix(keen(u,mid_.rgb),1.,smoothstep(1.2,5.,way)); }      // what is drawn out has nothing left to sharpen
+  if(way<5.&&uVhs<.01&&uSharp*uFilm>0.){ vec2 ce=(q-.5)*dot(q-.5,q-.5)*.0032*uSharp,p=ce*vec2(textureSize(uTex,0)),n=abs(p); float r,b; if(max(n.x,n.y)<1.){ vec3 m=mid_.rgb,x0=p.x>0.?left_:right_,x1=p.x>0.?right_:left_,y0=p.y>0.?under_:over_,y1=p.y>0.?over_:under_; r=m.r+(x0.r-m.r)*n.x+(y0.r-m.r)*n.y; b=m.b+(x1.b-m.b)*n.x+(y1.b-m.b)*n.y; } else { r=scene(u-ce).r; b=scene(u+ce).b; }
+    float dull=1./max(way,1.); c.r*=mix(1.,clamp(r/max(mid_.r,1e-4),.5,2.),dull); c.b*=mix(1.,clamp(b/max(mid_.b,1e-4),.5,2.),dull); }      // a trace of colour at the rim, as any lens has: less than a pixel lies between neighbours that are known. An edge that is drawn out has less of it
   if(uVhs>.01){ vec2 e=vec2(.0015*uVhs,0.); c.r=mix(c.r,scene(u+e).r,.8); c.b=mix(c.b,scene(u-e).b,.8); }
-  vec3 bl=texture(uBloom,u).rgb*.2134; float dirt=smoothstep(.45,.80,nsl(q*vec2(uRes.x/uRes.y,1.)*.9,2.)*.6+nsl(q*3.1+.3,1.)*.4)*smoothstep(1.2,7.,lum(bl)*uExp); c=mix(c,bl,(.040+.030*uNight)*(1.+.7*uVhs)*uFilm)+bl*dirt*.05*uFilm;
-  c+=min(uSunCol*vec3(.35,.34,.31),vec3(1.))*texture(uAO,u).g*.24*uSunS.z;
-  vec3 exposed=c*uExp*texelFetch(uMeter,ivec2(0),0).r*(1.+.16*uVhs);
+  if(uFilm>0.){ vec3 bl=texture(uBloom,u).rgb*.4055; c=mix(c,bl,(.040+.030*uNight)*(1.+.7*uVhs)*uFilm); if(lum(bl)*uExp>1.2) c+=bl*smoothstep(.45,.80,nsl(q*vec2(uRes.x/uRes.y,1.)*.9,2.)*.6+nsl(q*3.1+.3,1.)*.4)*smoothstep(1.2,7.,lum(bl)*uExp)*.05*uFilm; }      // without it nothing is drawn into uBloom, which may hold anything. Dirt on the glass, before bright lights
+  if(uSunS.z>0.) c+=min(uSunCol*vec3(.35,.34,.31),vec3(1.))*texture(uAO,u).g*.24*uSunS.z;
+  vec3 exposed=c*uExp*vEye*(1.+.16*uVhs);
   exposed=clamp(mix(exposed,vec3(0.),isnan(exposed)),0.,65504.);
   c=pow(uTone>.5?film(exposed):aces(exposed),vec3(1./2.2));
   float l=dot(c,vec3(.299,.587,.114)); c=mix(vec3(l),c,uSat*mix(1.,.45+.55*smoothstep(.02,.32,l),uNight)); c=mix(c,c*c*(3.-2.*c),uIndoor>.5?.46:.24*(1.-.45*uNight)); c*=mix(mix(vec3(1.005,1.,.995),vec3(.97,1.,1.05),uNight),vec3(1.035,1.0,.945),smoothstep(.12,.80,l)); c+=vec3(.012,.008,.004)*(1.-l)*(1.-uNight);
@@ -2639,33 +2828,88 @@ static const char *FS_UI = R"GLSL(
 in vec2 vU; in vec4 vC; out vec4 o; uniform sampler2D uFont; void main(){ float a=vU.x<0.?1.:texture(uFont,vU).r; o=vec4(vC.rgb,vC.a*a); }
 )GLSL";
 
+// A program and its uniforms. Their names are literals and keep their address, so after the first time the address alone finds them. What was sent last is remembered, and the same
+// value is not sent again: nobody may set these uniforms any other way.
 struct Prog {
   GLuint id = 0;
-  std::vector<std::pair<std::string, GLint>> loc;
-  GLint u(const char *n) {
-    for (auto &l : loc)
-      if (l.first == n) return l.second;
-    GLint g = glGetUniformLocation(id, n);
-    loc.push_back({n, g});
-    return g;
+  struct Uniform {
+    std::string name;
+    GLint at;
+    int n = 0;  // how many floats were sent last, -1: a whole number, 0: nothing yet
+    float was[16] = {};
+  };
+  std::vector<Uniform> all;
+  struct Known {
+    const char *name = nullptr;
+    int i = 0;
+  } known[64];
+  int knowns = 0;
+  Uniform &find(const char *n) {
+    size_t h = (size_t)((uint64_t)(uintptr_t)n * 0x9E3779B97F4A7C15ull >> 58);
+    for (int k = 0; k < 64 && known[h].name; k++, h = (h + 1) & 63)
+      if (known[h].name == n) return all[known[h].i];
+    size_t i = 0;
+    while (i < all.size() && all[i].name != n) i++;
+    if (i == all.size()) {
+      all.emplace_back();
+      all[i].name = n;
+      all[i].at = glGetUniformLocation(id, n);
+    }
+    if (knowns < 60) known[h] = {n, (int)i}, knowns++;
+    return all[i];
+  }
+  static bool other(Uniform &q, const void *v, int n) {
+    const size_t bytes = (n < 0 ? 1 : n) * sizeof(float);
+    if (q.at < 0 || (q.n == n && !memcmp(q.was, v, bytes))) return false;
+    memcpy(q.was, v, bytes);
+    q.n = n;
+    return true;
   }
   void use() { glUseProgram(id); }
-  void f(const char *n, float a) { glUniform1f(u(n), a); }
-  void i(const char *n, int a) { glUniform1i(u(n), a); }
-  void v2(const char *n, float a, float b) { glUniform2f(u(n), a, b); }
-  void v3(const char *n, vec3 a) { glUniform3f(u(n), a.x, a.y, a.z); }
-  void m(const char *n, const mat4 &a) { glUniformMatrix4fv(u(n), 1, GL_FALSE, a.m); }
+  template <size_t N>
+  GLint u(const char (&n)[N]) { return find(n).at; }  // for whoever sends it himself, every time
+  template <size_t N>
+  void f(const char (&n)[N], float a) {
+    if (Uniform &q = find(n); other(q, &a, 1)) glUniform1f(q.at, a);
+  }
+  template <size_t N>
+  void i(const char (&n)[N], int a) {
+    if (Uniform &q = find(n); other(q, &a, -1)) glUniform1i(q.at, a);
+  }
+  template <size_t N>
+  void v2(const char (&n)[N], float a, float b) {
+    const float v[] = {a, b};
+    if (Uniform &q = find(n); other(q, v, 2)) glUniform2f(q.at, a, b);
+  }
+  template <size_t N>
+  void v3(const char (&n)[N], vec3 a) {
+    const float v[] = {a.x, a.y, a.z};
+    if (Uniform &q = find(n); other(q, v, 3)) glUniform3f(q.at, a.x, a.y, a.z);
+  }
+  template <size_t N>
+  void m(const char (&n)[N], const mat4 &a) {
+    if (Uniform &q = find(n); other(q, a.m, 16)) glUniformMatrix4fv(q.at, 1, GL_FALSE, a.m);
+  }
 };
 // Every sampler keeps one texture unit for good, so a pass only binds what changes.
 enum Unit { TU_NOISE, TU_ATLAS, TU_REFL, TU_SHADOW, TU_WEAR, TU_LDAT, TU_LIDX, TU_WAVE, TU_WORDS, TU_DEF, TU_A, TU_B, TU_C, TU_D, TU_E, TU_LEAF, TU_METER, TU_GRAIN, TU_ENV, TU_IRR, TU_LAMPSH };
+// Whether the table of lamps fits into a uniform block, which most cards read faster than a texture. All machines of today have room for it, the oldest drivers of OpenGL 4.1 need not.
+static bool lampRows() {
+  static const bool fits = [] {
+    GLint most = 0;
+    glGetIntegerv(GL_MAX_UNIFORM_BLOCK_SIZE, &most);
+    return most >= 1920 * 16;
+  }();
+  return fits;
+}
 static GLuint compileStage(GLenum t, const char *name, const char *src, bool common, const std::string &defs, const char *extra = "") {
   GLuint s = glCreateShader(t);
   if (!s) {
     fprintf(stderr, "cannot create shader %s\n", name);
     return 0;
   }
-  const char *p[5] = {"#version 410 core\n", defs.c_str(), common ? GLSL_COMMON : "", extra, src};
-  glShaderSource(s, 5, p, nullptr);
+  const char *p[6] = {"#version 410 core\n", lampRows() ? "#define LAMPROWS\n" : "", defs.c_str(), common ? GLSL_COMMON : "", extra, src};
+  glShaderSource(s, 6, p, nullptr);
   glCompileShader(s);
   GLint ok = 0;
   glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
@@ -2711,12 +2955,14 @@ static Prog makeProg(const char *name, const char *vs, const char *fs, const std
   }
   GLuint k = glGetUniformBlockIndex(p.id, "Frame");
   if (k != GL_INVALID_INDEX) glUniformBlockBinding(p.id, k, 0);
+  k = glGetUniformBlockIndex(p.id, "Lamps");
+  if (k != GL_INVALID_INDEX) glUniformBlockBinding(p.id, k, 1);
   p.use();
   static const std::pair<const char *, int> un[] = {{"uNoise", TU_NOISE}, {"uAtlas", TU_ATLAS}, {"uRefl", TU_REFL}, {"uShadow", TU_SHADOW}, {"uWear", TU_WEAR},
                                                     {"uLDat", TU_LDAT},   {"uLIdx", TU_LIDX},   {"uWave", TU_WAVE}, {"uWords", TU_WORDS},   {"uDef", TU_DEF},
                                                     {"uLeaf", TU_LEAF},   {"uMeter", TU_METER}, {"uTex", TU_A},     {"uZ", TU_B},           {"uDepth", TU_C},
-                                                    {"uNrm", TU_DEF},     {"uVel", TU_WORDS},   {"uHist", TU_WEAR}, {"uAir", TU_REFL},
-                                                    {"uBloom", TU_D},     {"uSsr", TU_D},       {"uCarCity", TU_D},       {"uAO", TU_E},      {"uRoof", TU_E},        {"uFont", TU_A},
+                                                    {"uNrm", TU_DEF},     {"uVel", TU_WORDS},   {"uHist", TU_WEAR}, {"uAir", TU_REFL}, {"uReach", TU_REFL},
+                                                    {"uBloom", TU_D},     {"uSsr", TU_D},       {"uCarCity", TU_D},       {"uAO", TU_E},      {"uDim", TU_E},      {"uRoof", TU_E},        {"uFont", TU_A},
                                                     {"uGrain", TU_GRAIN}, {"uEnv", TU_ENV},     {"uIrr", TU_IRR},   {"uLampSh", TU_LAMPSH}, {"uSrc", TU_A}};
   for (auto &q : un) {
     GLint l = glGetUniformLocation(p.id, q.first);
@@ -2727,8 +2973,10 @@ static Prog makeProg(const char *name, const char *vs, const char *fs, const std
 
 // Side planes of a view volume; meshes are skipped chunk by chunk when they fall outside.
 struct Cull {
-  vec4 p[5];
+  vec4 p[6];
   int n;
+  const std::vector<Cull> *some = nullptr;  // smaller volumes, if only what lies in one of them counts
+  float side[8][4];  // the first four planes again, all their x together and so on, then the same without signs
   Cull(const mat4 &a, bool persp) : n(persp ? 5 : 4) {  // shadow volumes only use the four sides (casters may sit nearer the sun)
     const float *m = a.m;
     for (int i = 0; i < n; i++) {
@@ -2738,20 +2986,57 @@ struct Cull {
       float l = 1 / len(vec3{q.x, q.y, q.z});
       p[i] = {q.x * l, q.y * l, q.z * l, q.w * l};
     }
+    for (int i = 0; i < 4; i++) {
+      const float q[] = {p[i].x, p[i].y, p[i].z, p[i].w};
+      for (int k = 0; k < 4; k++) side[k][i] = q[k], side[k + 4][i] = fabsf(q[k]);
+    }
+  }
+  Cull &ends(const mat4 &a) {  // nothing beyond the far end either: a lamp reaches only so far
+    const float *m = a.m;
+    const vec4 q{m[3] - m[2], m[7] - m[6], m[11] - m[10], m[15] - m[14]};
+    const float l = 1 / len(vec3{q.x, q.y, q.z});
+    p[n++] = {q.x * l, q.y * l, q.z * l, q.w * l};
+    return *this;
   }
   bool out(vec3 c, vec3 h) const {
+#if defined(__SSE2__) && !defined(__FMA__)
+    auto at = [&](int k, float f) { return _mm_mul_ps(_mm_loadu_ps(side[k]), _mm_set1_ps(f)); };
+    const __m128 d = _mm_add_ps(_mm_add_ps(_mm_add_ps(at(0, c.x), at(1, c.y)), at(2, c.z)), _mm_loadu_ps(side[3])), e = _mm_add_ps(_mm_add_ps(at(4, h.x), at(5, h.y)), at(6, h.z));
+    if (_mm_movemask_ps(_mm_cmplt_ps(d, _mm_xor_ps(e, _mm_set1_ps(-0.f))))) return true;
+    for (int i = 4; i < n; i++) {
+#else
     for (int i = 0; i < n; i++) {
+#endif
       const vec4 &q = p[i];
       if (q.x * c.x + q.y * c.y + q.z * c.z + q.w < -(fabsf(q.x) * h.x + fabsf(q.y) * h.y + fabsf(q.z) * h.z)) return true;
     }
-    return false;
+    return some && std::all_of(some->begin(), some->end(), [&](const Cull &q) { return q.out(c, h); });
   }
   bool out(vec3 c, float r) const {
     for (int i = 0; i < n; i++) {
       const vec4 &q = p[i];
       if (q.x * c.x + q.y * c.y + q.z * c.z + q.w < -r) return true;
     }
-    return false;
+    return some && std::all_of(some->begin(), some->end(), [&](const Cull &q) { return q.out(c, r); });
+  }
+  // Which of n balls (their x, y, z and radius, in rows with room for a multiple of four) lie inside: a byte each.
+  void balls(const float *x, const float *y, const float *z, const float *r, size_t count, uint8_t *in) const {
+#if defined(__SSE2__) && !defined(__FMA__)
+    for (size_t i = 0; i < count; i += 4) {
+      const __m128 X = _mm_loadu_ps(x + i), Y = _mm_loadu_ps(y + i), Z = _mm_loadu_ps(z + i), R = _mm_xor_ps(_mm_loadu_ps(r + i), _mm_set1_ps(-0.f));
+      __m128 gone = _mm_setzero_ps();
+      for (int k = 0; k < n; k++) {
+        const __m128 d = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(p[k].x), X), _mm_mul_ps(_mm_set1_ps(p[k].y), Y)), _mm_mul_ps(_mm_set1_ps(p[k].z), Z)), _mm_set1_ps(p[k].w));
+        gone = _mm_or_ps(gone, _mm_cmplt_ps(d, R));
+      }
+      const uint32_t four = (uint32_t)_mm_cvtsi128_si32(_mm_packs_epi16(_mm_packs_epi32(_mm_castps_si128(gone), _mm_setzero_si128()), _mm_setzero_si128())) ^ 0xffffffffu;
+      memcpy(in + i, &four, 4);
+    }
+#else
+    for (size_t i = 0; i < count; i++) in[i] = !out({x[i], y[i], z[i]}, r[i]);
+#endif
+    if (some)
+      for (size_t i = 0; i < count; i++) in[i] = in[i] && !out({x[i], y[i], z[i]}, r[i]);
   }
 };
 
@@ -2774,7 +3059,7 @@ struct Veil {
     float i = 1 / c.w;
     return {(c.x * i * .5f + .5f) * VW, (c.y * i * .5f + .5f) * VH, i};
   }
-  void wall(const vec3 *p) {
+  void wall(const vec3 *p, int top = 0, int end = VH) {  // only the rows from top up to end
     vec4 a[3] = {clip(p[0]), clip(p[1]), clip(p[2])};
     vec3 q[4];
     int n = 0;
@@ -2797,7 +3082,7 @@ struct Veil {
       }
       float gx = ((B.z - A.z) * (C.y - A.y) - (C.z - A.z) * (B.y - A.y)) / ar, gy = ((C.z - A.z) * (B.x - A.x) - (B.z - A.z) * (C.x - A.x)) / ar,
             z0 = A.z - gx * A.x - gy * A.y - .5f * (fabsf(gx) + fabsf(gy));
-      int y0 = std::max(0, (int)std::min({A.y, B.y, C.y})), y1 = std::min(VH - 1, (int)std::max({A.y, B.y, C.y}));
+      int y0 = std::max(top, (int)std::min({A.y, B.y, C.y})), y1 = std::min(end - 1, (int)std::max({A.y, B.y, C.y}));
       const vec3 *e[4] = {&A, &B, &C, &A};
       for (int y = y0; y <= y1; y++) {
         float cy = y + .5f, l = 0, r = VW;
@@ -2815,8 +3100,8 @@ struct Veil {
       }
     }
   }
-  void finish() {
-    for (int b = 0; b < VH / BK; b++)
+  void finish(int top = 0, int end = VH) {
+    for (int b = top / BK; b < end / BK; b++)
       for (int a = 0; a < VW / BK; a++) {
         float m = 1e9f;
         for (int y = 0; y < BK; y++)
@@ -2826,6 +3111,25 @@ struct Veil {
   }
   bool hides(vec3 c, vec3 h) const {
     float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f, zn = 0;
+#if defined(__SSE2__) && !defined(__FMA__)
+    const float *m = M.m;
+    __m128 lx = _mm_set1_ps(1e9f), ly = lx, hx = _mm_set1_ps(-1e9f), hy = hx, hz = _mm_setzero_ps();
+    const __m128 X = _mm_setr_ps(c.x - h.x, c.x + h.x, c.x - h.x, c.x + h.x), Y = _mm_setr_ps(c.y - h.y, c.y - h.y, c.y + h.y, c.y + h.y), half = _mm_set1_ps(.5f);
+    for (int k = 0; k < 2; k++) {  // four corners at a time
+      const __m128 Z = _mm_set1_ps(k ? c.z + h.z : c.z - h.z);
+      auto row = [&](int r) {
+        return _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_set1_ps(m[r]), X), _mm_mul_ps(_mm_set1_ps(m[4 + r]), Y)), _mm_mul_ps(_mm_set1_ps(m[8 + r]), Z)), _mm_set1_ps(m[12 + r]));
+      };
+      const __m128 w = row(3);
+      if (_mm_movemask_ps(_mm_cmplt_ps(w, _mm_set1_ps(.3f)))) return false;
+      const __m128 i = _mm_div_ps(_mm_set1_ps(1), w), sx = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_mul_ps(row(0), i), half), half), _mm_set1_ps(VW)),
+                   sy = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_mul_ps(row(1), i), half), half), _mm_set1_ps(VH));
+      lx = _mm_min_ps(lx, sx), hx = _mm_max_ps(hx, sx), ly = _mm_min_ps(ly, sy), hy = _mm_max_ps(hy, sy), hz = _mm_max_ps(hz, i);
+    }
+    auto least = [](__m128 v) { v = _mm_min_ps(v, _mm_movehl_ps(v, v)); return _mm_cvtss_f32(_mm_min_ss(v, _mm_shuffle_ps(v, v, 1))); };
+    auto most = [](__m128 v) { v = _mm_max_ps(v, _mm_movehl_ps(v, v)); return _mm_cvtss_f32(_mm_max_ss(v, _mm_shuffle_ps(v, v, 1))); };
+    x0 = least(lx), y0 = least(ly), x1 = most(hx), y1 = most(hy), zn = most(hz);
+#else
     for (int i = 0; i < 8; i++) {
       vec4 q = clip({c.x + (i & 1 ? h.x : -h.x), c.y + (i & 2 ? h.y : -h.y), c.z + (i & 4 ? h.z : -h.z)});
       if (q.w < .3f) return false;
@@ -2836,14 +3140,19 @@ struct Veil {
       y1 = std::max(y1, s.y);
       zn = std::max(zn, s.z);
     }
+#endif
     int a0 = std::max(0, (int)floorf(x0) - 1), a1 = std::min(VW - 1, (int)floorf(x1) + 1), b0 = std::max(0, (int)floorf(y0) - 1),
         b1 = std::min(VH - 1, (int)floorf(y1) + 1);
+    if (a0 > a1 || b0 > b1) return true;
     zn *= 1.002f;  // a pixel of margin, so nothing peeps past the edge of a wall
+    if (z[(b0 + b1) / 2 * VW + (a0 + a1) / 2] <= zn) return false;  // most of what can be seen can be seen in its middle
     for (int b = b0 / BK; b <= b1 / BK; b++)
       for (int a = a0 / BK; a <= a1 / BK; a++) {
         if (lo[b * (VW / BK) + a] > zn) continue;
-        for (int y = std::max(b0, b * BK), ye = std::min(b1, b * BK + BK - 1); y <= ye; y++)
-          for (int x = std::max(a0, a * BK), xe = std::min(a1, a * BK + BK - 1); x <= xe; x++)
+        const int ya = std::max(b0, b * BK), ye = std::min(b1, b * BK + BK - 1), xa = std::max(a0, a * BK), xe = std::min(a1, a * BK + BK - 1);
+        if (ye - ya == BK - 1 && xe - xa == BK - 1) return false;  // all of the block counts, and somewhere in it lies its smallest value
+        for (int y = ya; y <= ye; y++)
+          for (int x = xa; x <= xe; x++)
             if (z[y * VW + x] <= zn) return false;
       }
     return true;
@@ -2902,12 +3211,20 @@ struct Chunk {
   vec3 c, h;
   uint32_t first[LODS], n[LODS];
   Fam fam;
+  bool stirs = false;  // has leaves that move in the wind
+  uint32_t look = 0;  // of what moves: another number when it has moved. 0: nobody has looked
 };  // centre, half size, index range of each level
+static const float WALL_LEAST = .003f;  // how much of the view a wall must fill to be worth drawing into the veil
+struct WallFace {
+  vec3 n, c;
+  float reach, r;
+};  // one big triangle of a wall as Renderer::choose() asks for it. n: square to it, twice its area long; c: its middle; reach: the square of the distance up to which it hides enough
 struct Cooked {
   std::vector<GVtx> v;
   std::vector<uint32_t> i;
   std::vector<Chunk> ch;
   std::vector<vec3> wall;
+  std::vector<WallFace> face;
   vec3 lo, hi;
 };  // a mesh sorted for the GPU, and the corners of its biggest walls; made on any thread
 // Finds equal keys: same(i, j) compares two items, hash(i) mixes one; returns for each item the first one equal to it.
@@ -3020,6 +3337,7 @@ static Cooked cook(const Mesh &m, float grain, bool lod = true) {
     for (; e < nt && key[e] >> 32 == k0; e++) {
       const uint32_t *w = &m.i[(size_t)(uint32_t)key[e] * 3];
       const Vtx &va = m.v[w[0]], &vb = m.v[w[1]], &vc = m.v[w[2]];
+      c.stirs |= va.m[0] == M_LEAF;
       bool rev = lod && dot(cross(vb.p - va.p, vc.p - va.p), va.n + vb.n + vc.n) < 0;
       for (int j = 0; j < 3; j++) {
         uint32_t q = o.i[e * 3 + j] = w[rev ? 2 - j : j];
@@ -3042,8 +3360,11 @@ static Cooked cook(const Mesh &m, float grain, bool lod = true) {
   }
   for (size_t t = 0; t < nt && lod; t++) {
     const Vtx &a = m.v[o.i[t * 3]], &b = m.v[o.i[t * 3 + 1]], &c = m.v[o.i[t * 3 + 2]];
-    if ((famOf(a.m[0]) == FM_WALL || a.m[0] == M_ROOF) && len(cross(b.p - a.p, c.p - a.p)) > 20)
+    if (const vec3 n = cross(b.p - a.p, c.p - a.p); (famOf(a.m[0]) == FM_WALL || a.m[0] == M_ROOF) && len(n) > 20) {
       for (vec3 p : {a.p, b.p, c.p}) o.wall.push_back(p);
+      const float r = .5f * sqrtf(len(n)), far_ = sqrtf(len(n) / WALL_LEAST) + r;
+      o.face.push_back({n, (a.p + b.p + c.p) / 3, far_ * far_, r});
+    }
   }
   if (!lod || nt < 60) return o;
   auto lev = partLevels(m);
@@ -3096,13 +3417,14 @@ static const std::array<uint8_t, 256> FAM = [] {
   for (int i = 0; i < 256; i++) t[i] = famOf((uint8_t)i);
   return t;
 }();
-static MeshUpload brew(const Mesh &m, Cooked &o, uint32_t base = 0) {  // base: how many vertices lie before these in the buffer
+static MeshUpload brew(const Mesh &m, Cooked &o, uint32_t base = 0, GVtx *to_ = nullptr) {  // base: how many vertices lie before these in the buffer; to_: where they go, if not into o
   const size_t nv = m.v.size(), nt = m.i.size() / 3;
   // Driver meshes and the whole crowd share this scratch space. Keep the larger size to avoid zeroing it after each small upload.
-  if (o.v.size() < nv) o.v.resize(nv);
+  if (!to_ && o.v.size() < nv) o.v.resize(nv);
+  GVtx *const packed = to_ ? to_ : o.v.data();
   o.ch.clear();
-  static std::vector<uint8_t> family;
-  if (family.size() < nv) family.resize(o.v.size());
+  static thread_local std::vector<uint8_t> family;
+  if (family.size() < nv) family.resize(std::max(nv, o.v.size()));
   bool baseOnly = true;
   float lo[3] = {1e9f, 1e9f, 1e9f}, hi[3] = {-1e9f, -1e9f, -1e9f};
   size_t k = 0;
@@ -3124,7 +3446,7 @@ static MeshUpload brew(const Mesh &m, Cooked &o, uint32_t base = 0) {  // base: 
     memcpy(normals, &n, sizeof normals);
     for (int j = 0; j < 4; j++) {
       const Vtx &a = m.v[k + j];
-      GVtx &g = o.v[k + j];
+      GVtx &g = packed[k + j];
       __m128 p;
       memcpy(&p, &a, sizeof p);
       lower = _mm_min_ps(p, lower);  // previous value wins on a tie, as with std::min and std::max
@@ -3141,7 +3463,7 @@ static MeshUpload brew(const Mesh &m, Cooked &o, uint32_t base = 0) {  // base: 
 #endif
   for (; k < nv; k++) {
     const Vtx &a = m.v[k];
-    GVtx &g = o.v[k];
+    GVtx &g = packed[k];
     family[k] = FAM[a.m[0]];
     baseOnly &= family[k] == FM_BASE;
     g.p = a.p;
@@ -3159,7 +3481,7 @@ static MeshUpload brew(const Mesh &m, Cooked &o, uint32_t base = 0) {  // base: 
   uint32_t n[FM_N] = {}, at[FM_N] = {};
   // Plain crowds need no index scan. For mixed meshes only the first vertex of each triangle selects its family.
   struct Span { uint32_t first, count, family; };
-  static std::vector<Span> spans;  // reused on the GL thread, like the Cooked output
+  static thread_local std::vector<Span> spans;
   spans.clear();
   bool ordered = true;
   if (baseOnly)
@@ -3200,6 +3522,89 @@ static MeshUpload brew(const Mesh &m, Cooked &o, uint32_t base = 0) {  // base: 
   }
   return {nv, nt * 3, o.i.data()};
 }
+// Cuts what brew() has made into parts that lie together, so that a view or a lamp only has to do with those near it.
+static void portion(Cooked &o, const MeshUpload &now, uint32_t base) {
+  static std::vector<Chunk> whole;
+  whole.swap(o.ch);
+  o.ch.clear();
+  for (const Chunk &c : whole) {
+    const uint32_t *const start = now.indices + c.first[0], *const end = start + c.n[0], *from = start;
+    const vec3 none{1e9f, 1e9f, 1e9f};
+    vec3 lo = none, hi = none * -1.f;
+    uint32_t look = 2166136261u;
+    auto close = [&](const uint32_t *to) {
+      Chunk p = c;
+      p.c = (lo + hi) * .5f;
+      p.h = (hi - lo) * .5f;
+      for (int l = 0; l < LODS; l++) p.first[l] = c.first[0] + (uint32_t)(from - start), p.n[l] = (uint32_t)(to - from);
+      p.look = look | 1;
+      o.ch.push_back(p);
+      from = to, lo = none, hi = none * -1.f, look = 2166136261u;
+    };
+    for (const uint32_t *i = start; i < end; i += 3) {
+      vec3 a = lo, b = hi;
+      for (int turn = 0; turn < 2; turn++) {
+        for (int k = 0; k < 3; k++) {
+          const vec3 &q = o.v[i[k] - base].p;
+          a = {std::min(a.x, q.x), std::min(a.y, q.y), std::min(a.z, q.z)};
+          b = {std::max(b.x, q.x), std::max(b.y, q.y), std::max(b.z, q.z)};
+        }
+        if (turn || i - from < 60 || o.ch.size() > 250 || std::max(b.x - a.x, std::max(b.y - a.y, b.z - a.z)) < 4) break;
+        close(i);
+        a = none, b = none * -1.f;
+      }
+      lo = a, hi = b;
+      for (int k = 0; k < 3; k++) {
+        uint32_t w[3];
+        memcpy(w, &o.v[i[k] - base].p, 12);
+        for (uint32_t x : w) look = (look ^ x) * 16777619u;
+      }
+    }
+    if (from < end) close(end);
+  }
+}
+// The same for one helper's share of the crowd, whose corners may lie elsewhere (v). It looks at 96 corners together, and closer only where one thing ends and the next begins.
+static void pieces(Cooked &o, const MeshUpload &up, const GVtx *v) {
+  const uint32_t step = 96, most = 6144;  // corners that are looked at together, and in one piece
+  const float wide = 6;                   // what lies closer together than so many metres stays together
+  const size_t whole = o.ch.size();
+  for (size_t k = 0; k < whole; k++) {
+    const Chunk q = o.ch[k];
+    vec3 LO{1e9f, 1e9f, 1e9f}, HI{-1e9f, -1e9f, -1e9f};
+    uint32_t from = 0;
+    auto close = [&](uint32_t to) {
+      if (to == from) return;
+      Chunk c = q;
+      c.c = (LO + HI) * .5f;
+      c.h = (HI - LO) * .5f;
+      for (int l = 0; l < LODS; l++) c.first[l] = q.first[0] + from, c.n[l] = to - from;
+      o.ch.push_back(c);
+      from = to;
+    };
+    for (uint32_t at = 0, n = 0, single = 0; at < q.n[0]; at += n) {
+      n = std::min(at < single ? 3 : step, q.n[0] - at);
+      const uint32_t *ix = up.indices + q.first[0] + at;
+      vec3 lo = v[ix[0]].p, hi = lo;
+      for (uint32_t i = 1; i < n; i++) {
+        const vec3 p = v[ix[i]].p;
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+      }
+      if (n > 3 && std::max({hi.x - lo.x, hi.y - lo.y, hi.z - lo.z}) > wide) {
+        single = at + n, n = 0;
+        continue;
+      }
+      const vec3 a{std::min(lo.x, LO.x), std::min(lo.y, LO.y), std::min(lo.z, LO.z)}, b{std::max(hi.x, HI.x), std::max(hi.y, HI.y), std::max(hi.z, HI.z)};
+      if (at > from && (at - from >= most || (o.ch.size() < 400 && std::max({b.x - a.x, b.y - a.y, b.z - a.z}) > wide))) {
+        close(at);
+        LO = lo, HI = hi;
+      } else
+        LO = a, HI = b;
+    }
+    close(q.n[0]);
+  }
+  o.ch.erase(o.ch.begin(), o.ch.begin() + (ptrdiff_t)whole);
+}
 // Bodies that helpers bend straight into the form the GPU reads. They lie in front of what brew() makes, with a part of their own for each body and family.
 struct Herd {
   std::vector<GVtx> v, last;
@@ -3220,6 +3625,126 @@ struct InstV {
 struct WasV {
   float m[12];
 };
+// Functions that not every driver has: null where they are missing.
+#ifndef APIENTRY
+#define APIENTRY
+#endif
+#if defined(__APPLE__)
+#define GL_LATE(name) nullptr
+#elif defined(_WIN32)
+#define GL_LATE(name) plat::glProc(#name)
+#elif defined(GLX_VERSION_1_3)
+#define GL_LATE(name) glXGetProcAddressARB((const GLubyte *)#name)
+#else
+#define GL_LATE(name) &name
+#endif
+static bool glHas(const char *extension) {
+  GLint n = 0;
+  glGetIntegerv(GL_NUM_EXTENSIONS, &n);
+  for (int i = 0; i < n; i++)
+    if (const char *name = (const char *)glGetStringi(GL_EXTENSIONS, i); name && !strcmp(name, extension)) return true;
+  return false;
+}
+// A draw that begins at any instance: nearly all drivers but Apple's have it. Without it the attributes are pointed anew for every batch.
+typedef void(APIENTRY *DrawFrom)(GLenum, GLsizei, GLenum, const void *, GLsizei, GLuint);
+static DrawFrom drawFrom() {
+  static const DrawFrom f = glHas("GL_ARB_base_instance") ? (DrawFrom)GL_LATE(glDrawElementsInstancedBaseInstance) : nullptr;
+  return f;
+}
+// A whole list of draws that lies in a buffer, one of these each.
+struct DrawV {
+  GLuint n, instances, first;
+  GLint base;
+  GLuint from;
+};
+typedef void(APIENTRY *DrawMany)(GLenum, GLenum, const void *, GLsizei, GLsizei);
+static DrawMany drawMany() {
+  static const DrawMany f = drawFrom() && glHas("GL_ARB_multi_draw_indirect") ? (DrawMany)GL_LATE(glMultiDrawElementsIndirect) : nullptr;
+  return f;
+}
+// Every mesh that is drawn by the instance lies here once more, end to end in one pair of buffers: then nothing has to be bound between them, and one call draws them all.
+struct Depot {
+  struct Slot {
+    uint32_t v = 0, i = 0, nv = 0, ni = 0;  // the first vertex and index, and room for how many
+    bool fresh = false;                     // whether it holds what the mesh holds
+  };
+  GLuint vao = 0, vb = 0, ib = 0;
+  size_t roomV = 0, roomI = 0, nv = 0, ni = 0;
+  std::vector<Slot> holes;
+  static void copy(GLuint from, GLuint to, size_t at, size_t bytes) {
+    if (!bytes) return;
+    glBindBuffer(GL_COPY_READ_BUFFER, from);
+    glBindBuffer(GL_COPY_WRITE_BUFFER, to);
+    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, (GLintptr)at, (GLsizeiptr)bytes);
+  }
+  void back(Slot &s) {
+    if (s.nv) holes.push_back(s);
+    s = Slot();
+  }
+  void put(GLuint fromV, GLuint fromI, uint32_t n, uint32_t k, Slot &s) {
+    if (n > s.nv || k > s.ni) {
+      back(s);
+      size_t h = 0;
+      while (h < holes.size() && (holes[h].nv < n || holes[h].ni < k)) h++;
+      if (h < holes.size()) {
+        s = holes[h];
+        holes.erase(holes.begin() + (ptrdiff_t)h);
+      } else {
+        if (nv + n > roomV) grow(vb, roomV, nv, nv + n, sizeof(GVtx));
+        if (ni + k > roomI) grow(ib, roomI, ni, ni + k, 4);
+        s.v = (uint32_t)nv, s.i = (uint32_t)ni, s.nv = n, s.ni = k;
+        nv += n, ni += k;
+      }
+    }
+    copy(fromV, vb, s.v * sizeof(GVtx), n * sizeof(GVtx));
+    copy(fromI, ib, (size_t)s.i * 4, (size_t)k * 4);
+    s.fresh = true;
+  }
+  void grow(GLuint &buffer, size_t &room, size_t used, size_t wanted, size_t each) {
+    GLuint larger = 0;
+    glGenBuffers(1, &larger);
+    room = std::max(wanted + wanted / 2, ((size_t)64 << 20) / each);  // what a drive across town fills: a move in the middle of it holds a picture up
+    glBindBuffer(GL_COPY_WRITE_BUFFER, larger);
+    glBufferData(GL_COPY_WRITE_BUFFER, (GLsizeiptr)(room * each), nullptr, GL_STATIC_DRAW);
+    copy(buffer, larger, 0, used * each);
+    if (buffer) glDeleteBuffers(1, &buffer);
+    buffer = larger;
+    if (vao) glDeleteVertexArrays(1, &vao);
+    vao = 0;
+  }
+};
+static Depot gDepot;
+// The still scene lies in a few large pages in the same way, so that a pass draws all of it with one call a page. A mesh that has moved into one has no buffers of its own any more.
+struct Page {
+  static constexpr uint32_t V = 1 << 20, I = 6 * V;  // vertices and indices, about as many for each as the city has; more for a mesh that is larger still
+  struct Free {  // stretches that nobody uses, in order and never two side by side
+    struct S {
+      uint32_t at, n;
+    };
+    std::vector<S> s;
+    bool take(uint32_t n, uint32_t &at) {
+      for (size_t k = 0; k < s.size(); k++)
+        if (s[k].n >= n) {
+          at = s[k].at;
+          s[k].at += n;
+          if (!(s[k].n -= n)) s.erase(s.begin() + (ptrdiff_t)k);
+          return true;
+        }
+      return false;
+    }
+    void give(uint32_t at, uint32_t n) {
+      if (!n) return;
+      size_t k = 0;
+      while (k < s.size() && s[k].at < at) k++;
+      s.insert(s.begin() + (ptrdiff_t)k, {at, n});
+      if (k + 1 < s.size() && at + n == s[k + 1].at) s[k].n += s[k + 1].n, s.erase(s.begin() + (ptrdiff_t)k + 1);
+      if (k && s[k - 1].at + s[k - 1].n == at) s[k - 1].n += s[k].n, s.erase(s.begin() + (ptrdiff_t)k);
+    }
+  };
+  GLuint vao = 0, vb = 0, ib = 0;
+  Free v, i;
+};
+static std::vector<Page> gPages;
 struct GpuMesh {
   GLuint vao = 0, vb = 0, ib = 0;
   mutable GLuint vaoI = 0;
@@ -3227,7 +3752,58 @@ struct GpuMesh {
   GLsizei n = 0;
   std::vector<Chunk> ch;
   std::vector<vec3> wall;
+  std::vector<WallFace> face;
+  uint32_t made = 0;  // another number each time it is made anew
+  bool live = false;  // it has been, so it may be again
+  static inline uint32_t serial = 0;
   vec3 c, h;  // vaoI: the same buffers with per-instance attributes; wall: big walls, three corners each; c, h: bounds
+  uint32_t nv = 0, ni = 0;  // how many vertices and indices the buffers hold
+  mutable Depot::Slot slot;
+  int page = -1;  // the page it lies in, whose vertex array is then its vao, and from which vertex and index on
+  uint32_t pageV = 0, pageI = 0;
+  void house() {
+    if (page >= 0 || !vb || !nv || !ni) return;
+    int p = 0;
+    uint32_t v = 0, i = 0;
+    for (;; p++) {
+      if (p == (int)gPages.size()) {
+        Page q;
+        const uint32_t roomV = std::max(nv, Page::V), roomI = std::max(ni, Page::I);
+        glGenBuffers(1, &q.vb);
+        glGenBuffers(1, &q.ib);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, q.vb);
+        glBufferData(GL_COPY_WRITE_BUFFER, (GLsizeiptr)roomV * sizeof(GVtx), nullptr, GL_STATIC_DRAW);
+        glBindBuffer(GL_COPY_WRITE_BUFFER, q.ib);
+        glBufferData(GL_COPY_WRITE_BUFFER, (GLsizeiptr)roomI * 4, nullptr, GL_STATIC_DRAW);
+        GpuMesh m;
+        m.vb = q.vb, m.ib = q.ib;
+        m.layout(q.vao);
+        q.v.give(0, roomV);
+        q.i.give(0, roomI);
+        gPages.push_back(std::move(q));
+      }
+      if (!gPages[(size_t)p].v.take(nv, v)) continue;
+      if (gPages[(size_t)p].i.take(ni, i)) break;
+      gPages[(size_t)p].v.give(v, nv);
+    }
+    const Page &q = gPages[(size_t)p];
+    Depot::copy(vb, q.vb, v * sizeof(GVtx), nv * sizeof(GVtx));
+    Depot::copy(ib, q.ib, (size_t)i * 4, (size_t)ni * 4);
+    GLuint names[] = {vb, ib};
+    glDeleteBuffers(2, names);
+    glDeleteVertexArrays(1, &vao);
+    vb = ib = 0;
+    vao = q.vao;
+    page = p, pageV = v, pageI = i;
+  }
+  void moveOut() {
+    if (page < 0) return;
+    gPages[(size_t)page].v.give(pageV, nv);
+    gPages[(size_t)page].i.give(pageI, ni);
+    page = -1;
+    pageV = pageI = 0;
+    vao = 0;
+  }
   void layout(GLuint &a) const {
     glGenVertexArrays(1, &a);
     glBindVertexArray(a);
@@ -3269,9 +3845,13 @@ struct GpuMesh {
     glBufferData(GL_ELEMENT_ARRAY_BUFFER, streamI, nullptr, GL_STREAM_DRAW);
   }
   void commit(const Cooked &m, const MeshUpload *stream = nullptr, const Herd *herd = nullptr) {
+    live = vb || page >= 0;
+    moveOut();
     bindForUpload();
+    made = ++serial;
     ch = m.ch;
     wall = m.wall;
+    face = m.face;
     vec3 lo = m.lo, hi = m.hi;
     const size_t hv = herd ? herd->nv : 0, hi_ = herd ? herd->ni : 0;
     if (hv) {
@@ -3288,12 +3868,11 @@ struct GpuMesh {
     h = (hi - lo) * .5f;
     if (stream) {
       // Keep buffer sizes stable as people come and go. Grow the store on demand and copy only the active prefix.
+      // The graphics may still be reading what the last picture sent: a new store each time, or some drivers wait for them here.
       auto send = [](GLenum target, size_t &capacity, size_t front, const void *first, size_t bytes, const void *data) {
         const size_t page = 512 * 1024;
-        if (front + bytes > capacity || !capacity) {
-          capacity = (front + bytes + page - 1) / page * page;
-          glBufferData(target, capacity, nullptr, GL_STREAM_DRAW);
-        }
+        if (front + bytes > capacity || !capacity) capacity = (front + bytes + page - 1) / page * page;
+        glBufferData(target, capacity, nullptr, GL_STREAM_DRAW);
         if (front) glBufferSubData(target, 0, front, first);
         if (bytes) glBufferSubData(target, front, bytes, data);
       };
@@ -3304,8 +3883,46 @@ struct GpuMesh {
       glBufferData(GL_ARRAY_BUFFER, m.v.size() * sizeof(GVtx), m.v.data(), GL_STATIC_DRAW);
       glBufferData(GL_ELEMENT_ARRAY_BUFFER, m.i.size() * sizeof(uint32_t), m.i.data(), GL_STATIC_DRAW);
     }
+    nv = (uint32_t)(stream ? hv + stream->nv : m.v.size());
+    ni = (uint32_t)(stream ? hi_ + stream->ni : m.i.size());
+    slot.fresh = false;
     n = 0;
     for (auto &q : ch) n += (GLsizei)q.n[0];
+  }
+  // The same in portions, so that no picture has to carry megabytes: call it once a picture until it says that all is there. Nothing is drawn of it before.
+  // sent: how many bytes have gone, 0 at first. most: how many may still go in this picture.
+  bool trickle(const Cooked &m, size_t &sent, size_t &most) {
+    if (!most) return false;
+    const size_t bv = m.v.size() * sizeof(GVtx), bi = m.i.size() * sizeof(uint32_t);
+    if (!sent) live = vb || page >= 0, moveOut();
+    bindForUpload();
+    if (!sent) {
+      streamV = streamI = 0;
+      n = 0;
+      glBufferData(GL_ARRAY_BUFFER, bv, nullptr, GL_STATIC_DRAW);
+      glBufferData(GL_ELEMENT_ARRAY_BUFFER, bi, nullptr, GL_STATIC_DRAW);
+    }
+    auto part = [&](GLenum target, size_t from, size_t bytes, const void *p) {
+      if (sent < from || sent >= from + bytes || !most) return;
+      const size_t at = sent - from, k = std::min(most, bytes - at);
+      glBufferSubData(target, at, k, (const char *)p + at);
+      sent += k;
+      most -= k;
+    };
+    part(GL_ARRAY_BUFFER, 0, bv, m.v.data());
+    part(GL_ELEMENT_ARRAY_BUFFER, bv, bi, m.i.data());
+    if (sent < bv + bi) return false;
+    made = ++serial;
+    ch = m.ch;
+    wall = m.wall;
+    face = m.face;
+    c = (m.lo + m.hi) * .5f;
+    h = (m.hi - m.lo) * .5f;
+    nv = (uint32_t)m.v.size();
+    ni = (uint32_t)m.i.size();
+    slot.fresh = false;
+    for (auto &q : ch) n += (GLsizei)q.n[0];
+    return true;
   }
   void upload(const Mesh &m, bool dyn = false) {
     if (!dyn) return commit(cook(m, 0));
@@ -3314,6 +3931,9 @@ struct GpuMesh {
     commit(o, &stream);
   }  // small things that move or repeat; tiles are cooked with a grain
   void free() {
+    ivbAt = 0;
+    gDepot.back(slot);
+    moveOut();
     if (vb) {
       glDeleteVertexArrays(1, &vao);
       if (vaoI) glDeleteVertexArrays(1, &vaoI);
@@ -3325,26 +3945,45 @@ struct GpuMesh {
     n = 0;
     ch.clear();
     wall.clear();
+    face.clear();
   }
-  // Draws k instances of one family, whose data starts at byte `at` of the instance buffer.
-  // wvb: where these instances were a picture ago, from byte `was` on; 0: nobody asks.
-  void instances(GLuint ivb, size_t at, int k, int fam, int lod, GLuint wvb = 0, size_t was = 0) const {
+  void layoutI(GLuint &a) const {
+    layout(a);
+    for (int k = 5; k < 13; k++) {
+      glEnableVertexAttribArray(k);
+      glVertexAttribDivisor(k, 1);
+    }
+    ivbAt = 0;
+  }
+  // Points the vertex array that is bound at the instances from number `at` on. wvb: a buffer whose rows say where they were a picture ago; 0: nobody asks.
+  mutable GLuint ivbAt = 0, wvbAt = 0;
+  mutable size_t atAt = 0;  // where it reads from now
+  void aim(GLuint ivb, size_t at, GLuint wvb) const {
+    if (ivb == ivbAt && at == atAt && wvb == wvbAt) return;
+    const size_t p = at * sizeof(InstV), w = wvb ? at * sizeof(WasV) : p;
+    glBindBuffer(GL_ARRAY_BUFFER, ivb);
+    for (int a = 0; a < 4; a++) glVertexAttribPointer(5 + a, 4, GL_FLOAT, 0, sizeof(InstV), (void *)(p + a * 16));
+    glVertexAttribPointer(9, 1, GL_FLOAT, 0, sizeof(InstV), (void *)(p + offsetof(InstV, def)));
+    if (wvb) glBindBuffer(GL_ARRAY_BUFFER, wvb);
+    for (int a = 0; a < 3; a++) glVertexAttribPointer(10 + a, 4, GL_FLOAT, 0, wvb ? sizeof(WasV) : sizeof(InstV), (void *)(w + a * 16));
+    ivbAt = ivb, atAt = at, wvbAt = wvb;
+  }
+  // Draws k instances of one family, from number `at` of the instance buffer on. bound: whether vaoI is bound already; afterwards it is, if there was anything to draw.
+  void instances(GLuint ivb, size_t at, int k, int fam, int lod, GLuint wvb, bool &bound) const {
+    const DrawFrom from = drawFrom();
     for (auto &q : ch)
       if (q.fam == fam && q.n[lod]) {
-        if (!vaoI) {
-          layout(vaoI);
-          for (int a = 5; a < 13; a++) {
-            glEnableVertexAttribArray(a);
-            glVertexAttribDivisor(a, 1);
-          }
-        }
-        glBindVertexArray(vaoI);
-        glBindBuffer(GL_ARRAY_BUFFER, ivb);
-        for (int a = 0; a < 4; a++) glVertexAttribPointer(5 + a, 4, GL_FLOAT, 0, sizeof(InstV), (void *)(at + a * 16));
-        glVertexAttribPointer(9, 1, GL_FLOAT, 0, sizeof(InstV), (void *)(at + offsetof(InstV, def)));
-        if (wvb) glBindBuffer(GL_ARRAY_BUFFER, wvb);
-        for (int a = 0; a < 3; a++) glVertexAttribPointer(10 + a, 4, GL_FLOAT, 0, wvb ? sizeof(WasV) : sizeof(InstV), (void *)((wvb ? was : at) + a * 16));
-        glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)q.n[lod], GL_UNSIGNED_INT, (void *)(size_t)(q.first[lod] * 4), k);
+        if (!vaoI)
+          layoutI(vaoI);
+        else if (!bound)
+          glBindVertexArray(vaoI);
+        bound = true;
+        aim(ivb, from ? 0 : at, wvb);
+        const void *first = (const void *)((size_t)q.first[lod] * 4);
+        if (from)
+          from(GL_TRIANGLES, (GLsizei)q.n[lod], GL_UNSIGNED_INT, first, k, (GLuint)at);
+        else
+          glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)q.n[lod], GL_UNSIGNED_INT, first, k);
       }
   }
 };
@@ -3613,6 +4252,8 @@ struct FrameU {
   vec4 sunT, sunC, sky, moon, envA, envB, grid, fog, rainP;
   mat4 rainM;
   vec4 probe[3];
+  mat4 lampM[6];  // one for each layer of the lamps' shadow maps, see lampShade
+  vec4 lampK[6];
 };  // the shaders' Frame block, std140
 
 // ---- what surfaces are made of, up close ----
@@ -3860,7 +4501,7 @@ struct Renderer {
   int SM = 2048;
   static const int CASC = 4, GRID = 96, PER = 24, LMAX = 480, DMAX = 80;
   static constexpr float CELL = 7;  // shadow map size and cascades, light grid cells, lights in each and their size in metres, lights and bent vehicles per frame
-  Prog scene[FM_N], low[FM_N], depth, depthCut, sky, part, rainP, linz, stipple, ssr, comp, air, meter, ao, blur, taa, tile, reach, smear, down, up, post, ui;
+  Prog scene[FM_N], low[FM_N], depth, depthCut, keep, sky, part, rainP, linz, stipple, halve, ssr, mellow, comp, air, meter, ao, blur, taa, tile, reach, smear, down, up, post, ui, restore;
   GpuMesh dyn;
   std::vector<const GpuMesh *> statics, glassy;
   struct Fade {
@@ -3872,15 +4513,15 @@ struct Renderer {
   std::vector<Light> lights;
   int statVer = 0;
   Grain grains;
-  GLuint grain = 0, noise = 0, wear = 0, wave = 0, atlas = 0, font = 0, words = 0, emptyVao = 0, ubo = 0, ivb = 0, defTex = 0, leaf = 0, lDat = 0, lIdx = 0, smTex = 0,
-         smFb[CASC] = {}, keepTex = 0, keepFb[2] = {}, roofTex = 0, roofFb = 0;
+  GLuint grain = 0, noise = 0, wear = 0, wave = 0, atlas = 0, font = 0, words = 0, emptyVao = 0, ubo = 0, lubo = 0, ivb = 0, defTex = 0, leaf = 0, lDat = 0, lIdx = 0, smTex = 0,
+         smFb[CASC] = {}, keepTex = 0, keepFb[3] = {}, roofTex = 0, roofFb = 0;
   int W = 0, H = 0;
   int msW = 0, msH = 0;
   GLuint msFb = 0, msCol = 0, msDep = 0;
-  static const int BL = 6;
+  static const int BL = 5;
   // gb: the scene as it is drawn (colour in hdr, motion, normals and gloss in the sheet, depth). compT: put together. past_: smoothed over time, this picture's and
-  // the last one's, at the size of the window; blurT, tileT, reachT: motion blur.
-  Target hdr, gb, refl, zT, ssrT, aoT, aoB, airT, compT, tileT, reachT, eyeT, past_[2], blurT, bloom[BL];
+  // the last one's, at the size of the window; blurT, tileT, reachT: motion blur. halfT: the colour at half its size and smaller, for blurred reflections.
+  Target hdr, gb, refl, halfT, zT, ssrT, ssrB, aoT, aoB, airT, compT, tileT, reachT, eyeT, past_[2], blurT, bloom[BL];
   bool multi = true;     // four samples a pixel instead of smoothing over time, for the slowest machines
   int pictures = 0, pastAt = 0;
   bool pastOk = false;
@@ -3900,13 +4541,19 @@ struct Renderer {
   float headroom = 1;  // peak display luminance divided by paper white
   FrameU fr;
   std::vector<PartV> parts;
+  int partsLeft = 0;  // helpers still at work on them
   struct Inst {
     const GpuMesh *m;
     mat4 x;
     vec4 tint;
-    int def, thin;
+    int def, thin, show;
   };
   std::vector<Inst> insts;
+  // Who draws a thing: the camera with its mirror, the maps of the sun, those of the lamps. What stands still for good is not in the queue for them, see standing.
+  enum { EYE = 1, SUN0 = 2, SUN1 = 4, SUN2 = 8, LAMP = 16, SEEN = 31 };
+  int show = SEEN;
+  void (*standing)(vec3 eye, const Cull *map, int maps) = nullptr;  // queues all round eye that stands still and reaches into one of these maps, whichever way the camera looks
+  int restVer = 0;                       // another number as soon as one of those things is gone
   int thin = 0;  // thin: how many of a pixel's four samples to leave out, for things that stand in the way of the camera
   std::function<void(const mat4 &, const View &)> extra;  // draws into the resolved picture right after the scene, with its depth on TU_C and no depth buffer: marks and particles below ground
   GLuint overFb = 0;  // the picture and the sheet without a depth, for extra
@@ -3919,7 +4566,7 @@ struct Renderer {
     if (on) glBlendFunci(1, GL_ONE, GL_ONE);
   }
   // Queue a mesh for this frame. tint.rgb multiplies car paint (tint.w > 0 turns it on); def is a row of the deformation texture, or -1.
-  void inst(const GpuMesh *m, const mat4 &x, vec4 tint = {1, 1, 1, 0}, int def = -1) { insts.push_back({m, x, tint, def, thin}); }
+  void inst(const GpuMesh *m, const mat4 &x, vec4 tint = {1, 1, 1, 0}, int def = -1) { insts.push_back({m, x, tint, def, thin, show}); }
   // Immutable rows after the dent lattices hold both blade paths, one row per angle, shared by every car of a kind.
   static constexpr int SWEEP = 64;
   static int sweepRow(int kind) { return DMAX + kind * (SWEEP + 1); }
@@ -3962,11 +4609,15 @@ struct Renderer {
     }
     depth = makeProg("depth", VS_SCENE, "void main(){}", "", false, false);
     depthCut = makeProg("depth cut-out", VS_SCENE, FS_DEPTH, std::string("#define CUTDEPTH\n") + LEAF_GLSL, false, false);
+    keep = makeProg("depth of what stays", VS_SCENE, FS_KEEP, std::string("#define CUTDEPTH\n") + LEAF_GLSL, false, false);
+    restore = makeProg("shadows again", VS_AGAIN, FS_AGAIN, "", false, false);
     sky = makeProg("sky", VS_FULL, FS_SKY);
     part = makeProg("particles", VS_PART, FS_PART, "", true);
     rainP = makeProg("rain", VS_RAIN, FS_RAIN, "", true);
     linz = makeProg("depth resolve", VS_FULL, FS_LINZ);
+    halve = makeProg("half size", VS_FULL, FS_COPY);
     ssr = makeProg("reflections", VS_FULL, FS_SSR);
+    mellow = makeProg("averaged reflections", VS_FULL, FS_MELLOW);
     comp = makeProg("composition", VS_FULL, FS_COMP);
     stipple = makeProg("stipple", VS_FULL, FS_STIPPLE);
     taa = makeProg("smoothing over time", VS_FULL, FS_TAA, "", false, true, false, VEL_GLSL);
@@ -3979,7 +4630,7 @@ struct Renderer {
     blur = makeProg("blur", VS_FULL, FS_BLUR);
     down = makeProg("down", VS_FULL, FS_DOWN);
     up = makeProg("up", VS_FULL, FS_UP);
-    post = makeProg("post", VS_FULL, FS_POST);
+    post = makeProg("post", VS_FULL, FS_POST, "#define EYE\n", false, true, false, VEL_GLSL);
     ui = makeProg("ui", VS_UI, FS_UI, "", false, false);
     glGenVertexArrays(1, &emptyVao);
     makeWear();
@@ -3988,6 +4639,10 @@ struct Renderer {
     grain = grains.finish();
     probe.init();
     glGenBuffers(1, &ubo);
+    glGenBuffers(1, &lubo);
+    glBindBuffer(GL_UNIFORM_BUFFER, lubo);
+    glBufferData(GL_UNIFORM_BUFFER, LMAX * 4 * sizeof(vec4), nullptr, GL_STREAM_DRAW);
+    glBindBufferBase(GL_UNIFORM_BUFFER, 1, lubo);
     glGenBuffers(1, &ivb);
     auto depthArray = [&](GLuint &t, GLuint *fb, int n, bool cmp) {
       glGenTextures(1, &t);
@@ -4012,7 +4667,7 @@ struct Renderer {
       }
     };
     depthArray(smTex, smFb, CASC, true);
-    depthArray(keepTex, keepFb, 2, false);
+    depthArray(keepTex, keepFb, 3, false);
     roofTex = makeTex(512, 512, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_FLOAT, nullptr, false);
     glGenFramebuffers(1, &roofFb);
     glBindFramebuffer(GL_FRAMEBUFFER, roofFb);
@@ -4021,7 +4676,7 @@ struct Renderer {
     glReadBuffer(GL_NONE);
     defs.resize(DMAX * (LN + 1));
     defTex = makeTex(LN + 1, defRows(), GL_RGBA32F, GL_RGBA, GL_FLOAT, nullptr);  // bend uses exact texels, blades interpolate
-    lDat = makeTex(8, LMAX, GL_RGBA32F, GL_RGBA, GL_FLOAT, nullptr, false);
+    lDat = makeTex(4, LMAX, GL_RGBA32F, GL_RGBA, GL_FLOAT, nullptr, false);
     lIdx = makeTex(GRID * PER / 4, GRID, GL_RGBA16UI, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, nullptr, false);
     glGenVertexArrays(1, &partVao);
     glGenBuffers(1, &partVb);
@@ -4331,39 +4986,64 @@ struct Renderer {
     }
     return y;
   }
-  // Screen rectangle, in mirror-texture pixels, that covers the skate block's visible puddles. Returns false when there are none within sight.
-  bool mirrorRect(const mat4 &VP, vec3 eye, int *rc) const {
-    float x0 = 1, y0 = 1, x1 = -1, y1 = -1;
+  // Screen rectangle, in mirror-texture pixels, that covers the skate block's visible puddles at this height. Returns false when there are none within sight.
+  // each: a rectangle for every one of them, long ones in pieces.
+  struct Patch {
+    int r[4];
+  };
+  bool mirrorRect(const mat4 &VP, vec3 eye, float plane, int *rc, const Veil *veil = nullptr, std::vector<Patch> *each = nullptr) const {
+    int lo[2] = {refl.w, refl.h}, hi[2] = {0, 0};
+    const int size[2] = {refl.w, refl.h};
     Cull cu(VP, true);
+    if (each) each->clear();
     for (auto &q : pud) {
       bool pool = q.r < .1f;
-      float r = pool ? 3.4f : q.r * 1.1f, y = pool ? .42f : fabsf(q.z) < 6 ? 0.f : .14f, hz = pool ? r : r * q.sq;
-      if (fabsf(q.x - eye.x) + fabsf(q.z - eye.z) > 95 || eye.y > 30 || cu.out({q.x, y, q.z}, {r, .05f, hz})) continue;
-      for (int i = 0; i < 4; i++) {
-        vec3 p{q.x + (i & 1 ? r : -r), y, q.z + (i & 2 ? hz : -hz)};
-        float w = VP.m[3] * p.x + VP.m[7] * p.y + VP.m[11] * p.z + VP.m[15];
-        if (w < .2f) {
-          x0 = y0 = -1;
-          x1 = y1 = 1;
-          break;
+      const float r = pool ? 3.4f : q.r * 1.46f, y = pool ? .42f : fabsf(q.z) < 6 ? 0.f : .14f, hz = pool ? r : r * q.sq;  // as far as water can stand, see puddle() in the shader
+      if (fabsf(q.x - eye.x) + fabsf(q.z - eye.z) > 95 || eye.y > 30 || fabsf(y - plane) > (pool ? .12f : .2f)) continue;
+      const int parts_ = std::min(std::max((int)(r * .4f), 1), 6);
+      for (int part_ = 0; part_ < parts_; part_++) {
+        const float hx = r / parts_, x = q.x - r + hx * (part_ * 2 + 1);
+        if (cu.out({x, y, q.z}, {hx, .05f, hz}) || (veil && veil->hides({x, y, q.z}, {hx, .05f, hz}))) continue;
+        vec4 c[4];
+        for (int i = 0; i < 4; i++) {
+          const vec3 p{x + (i == 1 || i == 2 ? hx : -hx), y, q.z + (i > 1 ? hz : -hz)};
+          const float *m = VP.m;
+          c[i] = {m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12], m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13], 0, m[3] * p.x + m[7] * p.y + m[11] * p.z + m[15]};
         }
-        vec3 c = xform(VP, p) / w;
-        x0 = std::min(x0, c.x);
-        x1 = std::max(x1, c.x);
-        y0 = std::min(y0, c.y);
-        y1 = std::max(y1, c.y);
+        float a[2] = {1, 1}, b[2] = {-1, -1}, near_ = 1e9f;
+        auto add = [&](float cx, float cy, float w) {
+          const float at[2] = {cx / w, cy / w};
+          for (int k = 0; k < 2; k++) a[k] = std::min(a[k], at[k]), b[k] = std::max(b[k], at[k]);
+          near_ = std::min(near_, w);
+        };
+        for (int i = 0; i < 4; i++) {  // the part of it in front of the camera
+          const vec4 &u = c[i], &v = c[(i + 1) & 3];
+          const float N = .1f;
+          if (u.w >= N) add(u.x, u.y, u.w);
+          if ((u.w >= N) != (v.w >= N)) add(lerp(u.x, v.x, (N - u.w) / (v.w - u.w)), lerp(u.y, v.y, (N - u.w) / (v.w - u.w)), N);
+        }
+        const float far_ = smooth(6, 24, near_), edge[2] = {lerp(.10f, .03f, far_), lerp(.14f, .05f, far_)};  // ripples shift the picture, less so far away
+        Patch t;
+        for (int k = 0; k < 2; k++) {
+          t.r[k] = (int)((clampf(a[k] - edge[k], -1, 1) * .5f + .5f) * size[k]);
+          t.r[k + 2] = std::min(size[k], (int)((clampf(b[k] + edge[k], -1, 1) * .5f + .5f) * size[k]) + 1) - t.r[k];
+        }
+        if (t.r[2] <= 0 || t.r[3] <= 0) continue;
+        for (int k = 0; k < 2; k++) lo[k] = std::min(lo[k], t.r[k]), hi[k] = std::max(hi[k], t.r[k] + t.r[k + 2]);
+        if (each) each->push_back(t);
       }
     }
-    x0 = clampf(x0 - .06f, -1, 1);
-    y0 = clampf(y0 - .10f, -1, 1);
-    x1 = clampf(x1 + .06f, -1, 1);
-    y1 = clampf(y1 + .10f, -1, 1);
-    if (x1 <= x0 || y1 <= y0) return false;
-    rc[0] = (int)((x0 * .5f + .5f) * refl.w);
-    rc[1] = (int)((y0 * .5f + .5f) * refl.h);
-    rc[2] = (int)((x1 - x0) * .5f * refl.w) + 1;
-    rc[3] = (int)((y1 - y0) * .5f * refl.h) + 1;
-    return true;
+    for (int k = 0; k < 2; k++) rc[k] = lo[k], rc[k + 2] = hi[k] - lo[k];
+    return rc[2] > 0 && rc[3] > 0;
+  }
+  // The part of a view that shows in a rectangle of the mirror texture, blown up to fill it: what lies outside of it need not be drawn.
+  mat4 within(mat4 m, const int *rc) const {
+    const float x0 = (rc[0] - 2) * 2.f / refl.w - 1, x1 = (rc[0] + rc[2] + 2) * 2.f / refl.w - 1, y0 = (rc[1] - 2) * 2.f / refl.h - 1, y1 = (rc[1] + rc[3] + 2) * 2.f / refl.h - 1;
+    for (int c = 0; c < 4; c++) {
+      m.m[c * 4] = (m.m[c * 4] * 2 - (x0 + x1) * m.m[c * 4 + 3]) / (x1 - x0);
+      m.m[c * 4 + 1] = (m.m[c * 4 + 1] * 2 - (y0 + y1) * m.m[c * 4 + 3]) / (y1 - y0);
+    }
+    return m;
   }
   static Target makeTarget(int w, int h, GLenum fmt, bool dep) {
     Target t;
@@ -4400,12 +5080,12 @@ struct Renderer {
   }
   struct Shelf {
     int w = 0, h = 0;
-    Target t[11];
+    Target t[13];
   } shelf[RUNGS];
   int stood = 0;
   void trade(Shelf &s) {
     int k = 0;
-    for (Target *t : {&hdr, &gb, &refl, &zT, &ssrT, &aoT, &aoB, &airT, &compT, &tileT, &reachT}) std::swap(*t, s.t[k++]);
+    for (Target *t : {&hdr, &gb, &refl, &halfT, &zT, &ssrT, &ssrB, &aoT, &aoB, &airT, &compT, &tileT, &reachT}) std::swap(*t, s.t[k++]);
     std::swap(W, s.w);
     std::swap(H, s.h);
   }
@@ -4505,7 +5185,8 @@ struct Renderer {
     H = h;
     int hw = std::max(1, w / 2), hh = std::max(1, h / 2);
     hdr = makeTarget(w, h, GL_RGBA16F, false);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 5);
+    halfT = makeTarget(hw, hh, GL_R11F_G11F_B10F, false);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 4);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     glGenerateMipmap(GL_TEXTURE_2D);
     gb.w = w;
@@ -4534,6 +5215,7 @@ struct Renderer {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
     ssrT = makeTarget(hw, hh, GL_RGBA16F, false);
+    ssrB = makeTarget(hw, hh, GL_RGBA16F, false);
     aoT = makeTarget(hw, hh, GL_RGBA16F, false);
     aoB = makeTarget(hw, hh, GL_RGBA8, false);
   }
@@ -4543,7 +5225,7 @@ struct Renderer {
     w = std::max(64, (int)(w * k));
     h = std::max(64, (int)(h * k));
     if (multi) w = W, h = H;
-    if (bloom[0].fb && bloom[0].w == std::max(1, w / 2) && bloom[0].h == std::max(1, h / 2) && (multi ? !past_[0].fb : past_[0].w == w && past_[0].h == h)) return;
+    if (bloom[0].fb && bloom[0].w == std::max(1, w / 4) && bloom[0].h == std::max(1, h / 4) && (multi ? !past_[0].fb : past_[0].w == w && past_[0].h == h)) return;
     pastOk = false;
     for (auto &t : past_) freeTarget(t);
     for (auto &t : bloom) freeTarget(t);
@@ -4552,9 +5234,10 @@ struct Renderer {
       for (auto &t : past_) t = makeTarget(w, h, GL_RGBA16F, false);
       blurT = makeTarget(w, h, GL_R11F_G11F_B10F, false);
     }
-    for (auto &b : bloom) {
-      w = std::max(1, w / 2);
-      h = std::max(1, h / 2);
+    for (auto &b : bloom) {  // a quarter of the size, an eighth, and so on
+      const int by = &b == bloom ? 4 : 2;
+      w = std::max(1, w / by);
+      h = std::max(1, h / by);
       b = makeTarget(w, h, GL_R11F_G11F_B10F, false);
     }
   }
@@ -4567,8 +5250,18 @@ struct Renderer {
     std::vector<int> head, next, at;
     GLuint vb = 0;
     MeshUpload now{};
-    bool pending = false;
+    bool pending = false, herd = false;  // herd: all of the picture lies in gHerd
   } trail;
+  // Room for everybody who moves. All of it is touched now: a page of memory costs its first visitor more than what he does there.
+  void reserveCrowd(Mesh &m) {
+    dyn.reserveCrowd(m);
+    const size_t n = GpuMesh::streamScratch().v.size();
+    m.v.resize(m.v.capacity());
+    m.i.resize(m.i.capacity());
+    m.clear();
+    trail.last.resize(n);
+    trail.go.resize(n * 4);
+  }
   // A helper for one small piece of work at a time. If it has not begun by the time somebody waits for it, it is done on the spot.
   struct Errand {
     enum { NONE, POSTED, BUSY } state = NONE;
@@ -4617,25 +5310,40 @@ struct Renderer {
   } errand;
   // Everybody and everything that moves, once a picture and before render().
   void movers(const Mesh &m) {
+    trail.herd = false;
     if (!gHerd.join) gHerd.nv = gHerd.ni = 0;
     trail.front = gHerd.nv;
     trail.pending = true;
     errand.wait();
     trail.now = brew(m, GpuMesh::streamScratch(), (uint32_t)trail.front);
-    if (!multi) errand.send([this] { follow(); });
+    errand.send([this] {
+      if (!multi) follow(GpuMesh::streamScratch().v.data(), trail.now.nv, trail.last.data(), trail.lastN, trail);
+      portion(GpuMesh::streamScratch(), trail.now, (uint32_t)trail.front);
+    });
+  }
+  // The same when helpers build all of it, each a part of gHerd (see Cast).
+  void movers() {
+    errand.wait();
+    Cooked &o = GpuMesh::streamScratch();
+    o.ch.clear();
+    o.lo = {1e9f, 1e9f, 1e9f}, o.hi = {-1e9f, -1e9f, -1e9f};
+    trail.now = {};
+    trail.lastN = 0;
+    trail.pending = trail.herd = true;
   }
   // Sends all of it to the GPU, as late as possible: until then helpers are at work on the herd and on the matching.
   void settle(bool fresh) {
     Trail &t = trail;
     errand.wait();
     if (gHerd.join) gHerd.join(), gHerd.join = nullptr;
+    if (t.herd) t.front = gHerd.nv;
     const size_t n = t.now.nv;
     const bool made = t.pending;
     t.pending = false;
     if (made) {
       Cooked &o = GpuMesh::streamScratch();
       dyn.commit(o, &t.now, &gHerd);
-      o.v.swap(t.last);  // the next brew() writes over the older one
+      if (n) o.v.swap(t.last);  // the next brew() writes over the older one
       t.lastN = n;
     }
     if (multi || !dyn.vao) return;
@@ -4678,12 +5386,8 @@ struct Renderer {
   }
   // The mesh of everybody who moves is built anew for each picture, and people come and go in it. Vertices keep their order, materials and texture places, so both
   // meshes are walked side by side; after a gap the walk picks up again at marks that depend on the contents alone. The herd knows its own way.
-  void follow() {
-    Trail &t = trail;
-    const std::vector<GVtx> &v = GpuMesh::streamScratch().v;
-    const size_t n = t.now.nv, ln = t.lastN;
+  static void follow(const GVtx *a, size_t n, const GVtx *b, size_t ln, Trail &t) {
     if (t.go.size() < n * 4) t.go.resize((n + 16384) * 4);
-    const GVtx *a = v.data(), *b = t.last.data();
     int16_t *go = t.go.data();
     auto sig = [](const GVtx &x) {
       uint32_t q[2];
@@ -4760,7 +5464,6 @@ struct Renderer {
   std::vector<mat4> instWas;
   std::vector<WasV> wv;
   GLuint wvb = 0;
-  int wasN = 0;
   // Finds for every instance the one of the same mesh that it was in the last picture. Both queues are sorted by mesh and mostly keep their order.
   void recall(bool fresh) {
     const size_t n = insts.size();
@@ -4881,7 +5584,8 @@ struct Renderer {
     }
     for (int i = 0; i < 8; i++) fr.rip[i] = rip[i];
   }
-  // Lights go into a texture, and each 7 m cell of a grid around the camera lists the ones that reach it.
+  float glow = 0;  // how much light all lamps, fires and flashes near the camera give
+  // Lights go into a table, and each 7 m cell of a grid around the camera lists the ones that reach it, after how high they reach.
   void gridLights(vec3 eye) {
     const float R = CELL * GRID * .5f;
     float x0 = floorf(eye.x / CELL) * CELL - R, z0 = floorf(eye.z / CELL) * CELL - R;
@@ -4903,6 +5607,11 @@ struct Renderer {
       ord.resize(LMAX);
     }
     fr.grid = {x0, z0, 1 / CELL, (float)ord.size()};
+    glow = 0;
+    for (const Q &q : ord) {
+      const Light &l = lights[q.i];
+      glow += (l.c.x + l.c.y + l.c.z) * l.r / (1 + q.k * q.k * l.r * l.r * .002f);
+    }
     if (ord.empty()) return;
     if (indoor) {  // his eye gets used to a lit room, where the torch then counts for less
       static float room = 0;
@@ -4922,7 +5631,7 @@ struct Renderer {
         if (t.shadow) t.c *= 1 / (1 + .8f * room);
     }
     static std::vector<vec4> dat;
-    dat.assign((size_t)LMAX * 8, vec4{});
+    dat.assign(ord.size() * 4, vec4{});
     lampPick(eye, ord.size(), [&](size_t n) -> Light & { return lights[ord[n].i]; });
     struct Slot {
       float k;
@@ -4932,27 +5641,39 @@ struct Renderer {
     static std::vector<uint8_t> cnt;
     cell.resize((size_t)GRID * GRID * PER);
     cnt.assign((size_t)GRID * GRID, 0);
+    static std::vector<float> top;  // how high the lights of a cell reach
+    top.assign((size_t)GRID * GRID, -1e3f);
+    int row0 = GRID, row1 = -1;
     for (int n = 0; n < (int)ord.size(); n++) {
       const Light &l = lights[ord[n].i];
       bool spot = l.cone > 0;
       vec3 dir = spot ? norm(l.d) : vec3{0, -1, 0};
       vec3 c = l.c * fr.envB.y;
-      dat[n * 8] = {l.p.x, l.p.y, l.p.z, 1 / (l.r * l.r)};
-      dat[n * 8 + 1] = {c.x, c.y, c.z, spot ? l.cone : 0};
-      dat[n * 8 + 2] = {dir.x, dir.y, dir.z, spot && fabsf(dir.y) < .3f && !l.shadow && !indoor ? 1.f : 0.f};
-      dat[n * 8 + 3] = {l.tube.x, l.tube.y, l.tube.z, 0};
+      dat[n * 4] = {l.p.x, l.p.y, l.p.z, 1 / (l.r * l.r)};
+      dat[n * 4 + 1] = {c.x, c.y, c.z, spot ? l.cone : 0};
+      dat[n * 4 + 2] = {dir.x, dir.y, dir.z, spot && fabsf(dir.y) < .3f && !l.shadow && !indoor ? 1.f : 0.f};
+      dat[n * 4 + 3] = {l.tube.x, l.tube.y, l.tube.z, 0};
+      int layer = 0;
       for (auto &q : lampSh.cast)
         if (q.light == n) {
-          dat[n * 8 + 3].w = (float)(q.layer + 1) + .98f * q.k;
-          memcpy(&dat[n * 8 + 4], q.M.m, sizeof q.M.m);
+          const float *m = q.M.m;
+          const vec3 x{m[0], m[4], m[8]}, z{m[2], m[6], m[10]}, d{m[3], m[7], m[11]};
+          const float a = dot(z, d);
+          layer = q.layer + 1;
+          fr.lampM[q.layer] = q.M;
+          fr.lampK[q.layer] = {1 / len(x), std::min(q.k, 1.f), a, m[14] - a * m[15]};
         }
+      const uint16_t entry = (uint16_t)((n + 1) | layer << 10 | (spot && dir.y > -.99999f ? 1 << 13 : 0) | (len2(l.tube) > 0 ? 1 << 15 : 0));  // see lamps() in the shaders
+      const float up = l.p.y + fabsf(l.tube.y) + (spot ? l.r * std::max(0.f, dir.y >= l.cone ? 1.f : cosf(acosf(dir.y) - acosf(l.cone))) : l.r), reach = l.r * (indoor ? .93f : .95f);  // beyond that the shaders leave it out
       float pw = c.x + c.y + c.z, sn = spot ? sqrtf(std::max(0.f, 1 - l.cone * l.cone)) : 0, fl = sqrtf(dir.x * dir.x + dir.z * dir.z);
       int a0 = std::max(0, (int)((l.p.x - l.r - x0) / CELL)), a1 = std::min(GRID - 1, (int)((l.p.x + l.r - x0) / CELL)),
           b0 = std::max(0, (int)((l.p.z - l.r - z0) / CELL)), b1 = std::min(GRID - 1, (int)((l.p.z + l.r - z0) / CELL));
+      row0 = std::min(row0, b0), row1 = std::max(row1, b1);
       for (int b = b0; b <= b1; b++)
         for (int a = a0; a <= a1; a++) {
           float cx = x0 + (a + .5f) * CELL - l.p.x, cz = z0 + (b + .5f) * CELL - l.p.z, d = sqrtf(cx * cx + cz * cz), m = CELL * .71f;
-          if (d > l.r + m) continue;
+          const float ex = std::max(0.f, fabsf(cx) - CELL * .5f - fabsf(l.tube.x)), ez = std::max(0.f, fabsf(cz) - CELL * .5f - fabsf(l.tube.z));
+          if (ex * ex + ez * ez > reach * reach) continue;
           if (spot && fl > .6f && d > m) {
             float along = (cx * dir.x + cz * dir.z) / fl, off = fabsf(cx * dir.z - cz * dir.x) / fl;
             if (along < -m || (off - m) * l.cone > (along + m) * sn * 1.05f) continue;
@@ -4961,27 +5682,42 @@ struct Renderer {
           int ci = b * GRID + a;
           Slot *s = &cell[(size_t)ci * PER];
           int nn = cnt[ci];
-          if (nn == PER) {
-            if (s[PER - 1].k >= k) continue;
-            nn = PER - 1;
+          top[ci] = std::max(top[ci], up);
+          if (nn == PER - 1) {
+            if (s[PER - 2].k >= k) continue;
+            nn = PER - 2;
           }
           int at = nn;
           while (at > 0 && s[at - 1].k < k) {
             s[at] = s[at - 1];
             at--;
           }
-          s[at] = {k, (uint16_t)(n + 1)};
+          s[at] = {k, entry};
           cnt[ci] = (uint8_t)(nn + 1);
         }
     }
     static std::vector<uint16_t> ix;
-    ix.assign((size_t)GRID * GRID * PER, 0);
-    for (int i = 0; i < GRID * GRID; i++)
-      for (int j = 0; j < cnt[i]; j++) ix[(size_t)i * PER + j] = cell[(size_t)i * PER + j].i;
-    tex(TU_LDAT, GL_TEXTURE_2D, lDat);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 8, (GLsizei)ord.size(), GL_RGBA, GL_FLOAT, dat.data());
+    static int was0 = 0, was1 = GRID - 1;  // the rows of cells that had any light in them the last time
+    const int a = std::min(row0, was0), b = std::max(row1, was1);
+    ix.assign((size_t)std::max(b - a + 1, 0) * GRID * PER, 0);
+    for (int i = row0 * GRID; i < (row1 + 1) * GRID; i++)
+      if (cnt[i]) {
+        uint16_t *o = &ix[(size_t)(i - a * GRID) * PER];
+        *o = (uint16_t)std::min(65535.f, std::max(1.f, (top[i] + 1024) * 32 + 1));
+        for (int j = 0; j < cnt[i]; j++) *++o = cell[(size_t)i * PER + j].i;
+      }
+    was0 = row0, was1 = row1;
+    if (lampRows()) {
+      glBindBuffer(GL_UNIFORM_BUFFER, lubo);
+      glBufferData(GL_UNIFORM_BUFFER, LMAX * 4 * sizeof(vec4), nullptr, GL_STREAM_DRAW);
+      glBufferSubData(GL_UNIFORM_BUFFER, 0, dat.size() * sizeof(vec4), dat.data());
+      glBindBufferBase(GL_UNIFORM_BUFFER, 1, lubo);
+    } else {
+      tex(TU_LDAT, GL_TEXTURE_2D, lDat);
+      glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, (GLsizei)ord.size(), GL_RGBA, GL_FLOAT, dat.data());
+    }
     tex(TU_LIDX, GL_TEXTURE_2D, lIdx);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GRID * PER / 4, GRID, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, ix.data());
+    if (b >= a) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, a, GRID * PER / 4, b - a + 1, GL_RGBA_INTEGER, GL_UNSIGNED_SHORT, ix.data());
   }
 
   // Picks the twenty lights that glow most in the air in front of the camera.
@@ -5020,35 +5756,61 @@ struct Renderer {
   struct Run {
     GLuint vao;
     uint32_t first, n;
+    GLint base;  // added to every index
     float off;
   };
-  std::vector<Run> runs[FM_N];
+  typedef std::vector<Run> Runs[FM_N];
+  Runs runs;
   bool sorted_ = false;  // near ones first: worth more draw calls where a pixel is dear
+  bool ordered = false;  // whether the runs that see() has found are in such an order, which play() then keeps
   // Collects the index ranges of whatever a view can see, one list per family, neighbours joined. Detail finer than fine metres, or than small times its
-  // distance from eye, is left out.
-  void see(const Cull &cu, const std::vector<const GpuMesh *> &src, vec3 eye, float small, float fine = 0, float maxD = 1e9f, const Veil *veil = nullptr) {
-    for (auto &r : runs) r.clear();
+  // distance from eye, is left out. Only to is written, so that a helper may do it.
+  static void gather(Runs &to, bool nearFirst, const Cull &cu, const GpuMesh *const *src, size_t count, vec3 eye, float small, float fine, float maxD, const Veil *veil) {
     auto gap = [&](vec3 c, vec3 h) {
       vec3 d{std::max(0.f, fabsf(c.x - eye.x) - h.x), std::max(0.f, fabsf(c.y - eye.y) - h.y), std::max(0.f, fabsf(c.z - eye.z) - h.z)};
       return len(d);
     };
-    for (const GpuMesh *m : src) {
+    for (const GpuMesh *const *end = src + count; src < end; src++) {
+      const GpuMesh *m = *src;
       if (!m->n || cu.out(m->c, m->h) || (maxD < 1e8f && gap(m->c, m->h) > maxD) || (veil && veil->hides(m->c, m->h))) continue;
+      const bool many = m->ch.size() > 1;
       for (auto &q : m->ch) {
-        if (m->ch.size() > 1 && (cu.out(q.c, q.h) || (veil && veil->hides(q.c, q.h)))) continue;
+        if (many && cu.out(q.c, q.h)) continue;
         const float off = gap(q.c, q.h);
         int l = level(std::max(fine, small * off));
-        uint32_t n = q.n[l], at = q.first[l];
-        if (!n) continue;
-        auto &r = runs[q.fam];
-        if (!r.empty() && r.back().vao == m->vao && r.back().first + r.back().n == at && (!sorted_ || fabsf(r.back().off - off) < 3))
-          r.back().n += n;
+        uint32_t n = q.n[l], at = q.first[l] + m->pageI;
+        const GLint base = (GLint)m->pageV;
+        if (!n || (many && veil && veil->hides(q.c, q.h))) continue;
+        auto &r = to[q.fam];
+        if (!r.empty() && r.back().vao == m->vao && r.back().base == base && r.back().first + r.back().n == at && (!nearFirst || fabsf(r.back().off - off) < 3))
+          r.back().n += n, r.back().off = std::min(r.back().off, off);
         else
-          r.push_back({m->vao, at, n, off});
+          r.push_back({m->vao, at, n, base, off});
       }
     }
-    if (sorted_)
-      for (auto &r : runs) std::stable_sort(r.begin(), r.end(), [](const Run &a, const Run &b) { return a.off < b.off; });
+  }
+  static void nearest(Runs &to) {
+    for (auto &r : to) std::stable_sort(r.begin(), r.end(), [](const Run &a, const Run &b) { return a.off < b.off; });
+  }
+  void see(const Cull &cu, const std::vector<const GpuMesh *> &src, vec3 eye, float small, float fine = 0, float maxD = 1e9f, const Veil *veil = nullptr) {
+    for (auto &r : runs) r.clear();
+    ordered = sorted_;
+    gather(runs, sorted_, cu, src.data(), src.size(), eye, small, fine, maxD, veil);
+    if (sorted_) nearest(runs);
+  }
+  // All still things but those that change places with others just now: these are drawn by themselves.
+  void solids(std::vector<const GpuMesh *> &o) const {
+    o = statics;
+    for (auto &q : fades)
+      if (!q.rest) o.erase(std::find(o.begin(), o.end(), q.m));
+  }
+  // The main view, solid or glass: see() with what has been found ahead of time, if it was, and with what moves behind it.
+  void seeMain(const Cull &view, const std::vector<const GpuMesh *> &src, vec3 eye, float px, bool glass) {
+    if (!ahead.good || sorted_) return see(view, src, eye, px, 0, 1e9f, &veil);
+    for (int f = 0; f < FM_N; f++) runs[f].swap(glass ? ahead.glass[f] : ahead.solid[f]);
+    ordered = false;
+    const GpuMesh *moving = &dyn;
+    if (!glass) gather(runs, false, view, &moving, 1, eye, px, 0, 1e9f, &veil);
   }
   static int level(float size) {
     int l = 0;
@@ -5073,29 +5835,84 @@ struct Renderer {
     glVertexAttrib4f(12, 0, 0, 1, 0);
     glVertexAttrib4f(13, 0, 0, 0, 0);
   }  // identity placement for meshes that are not instances
-  void play(int f) const {
-    GLuint v = 0;
+  static int row(int f) {  // the order of families in a list of draws: those that only show their shape in a map of depth lie side by side
+    static const int at[FM_N] = {0, 4, 3, 1, 5, 6, 2};  // base, rich, deep; walls; ground, cut-outs and panes
+    return at[f];
+  }
+  // Draws what see() has found of a family, or of all from f to last in the order of row(): whatever lies in the same buffers with a single call.
+  // within: of the many small parts of the base and of leaves only what is nearer than so many metres.
+  void play(int f, int last = -1, float within = 1e9f) const {
+    struct List {
+      GLuint vao;
+      std::vector<GLsizei> n;
+      std::vector<const void *> from;
+      std::vector<GLint> base;
+    };
+    static std::vector<List> list;
+    size_t used = 0;
+    for (int k = 0; k < FM_N; k++) {
+      if (row(k) < row(f) || row(k) > row(last < 0 ? f : last)) continue;
+      for (const Run &r : runs[k]) {
+        if (r.off >= within && (k == FM_BASE || k == FM_CUT)) continue;
+        size_t i = ordered || k == FM_PANE ? std::max<size_t>(used, 1) - 1 : 0;
+        while (i < used && list[i].vao != r.vao) i++;
+        if (i == used) {
+          if (used++ == list.size()) list.emplace_back();
+          list[i].vao = r.vao;
+          list[i].n.clear(), list[i].from.clear(), list[i].base.clear();
+        }
+        list[i].n.push_back((GLsizei)r.n);
+        list[i].from.push_back((const void *)((size_t)r.first * 4));
+        list[i].base.push_back(r.base);
+      }
+    }
+    if (!used) return;
     still();
-    for (auto &r : runs[f]) {
-      if (r.vao != v) glBindVertexArray(v = r.vao);
-      glDrawElements(GL_TRIANGLES, (GLsizei)r.n, GL_UNSIGNED_INT, (void *)(size_t)(r.first * 4));
+    for (size_t i = 0; i < used; i++) {
+      const List &q = list[i];
+      glBindVertexArray(q.vao);
+      glMultiDrawElementsBaseVertex(GL_TRIANGLES, q.n.data(), GL_UNSIGNED_INT, q.from.data(), (GLsizei)q.n.size(), q.base.data());
     }
   }
   struct Batch {
     const GpuMesh *m;
     int at, n, lod;
+    uint32_t fams;  // a bit for each family it has at this level
   };
   std::vector<InstV> iv;
   std::vector<vec4> sph;
+  std::vector<float> ballX, ballY, ballZ, ballR;  // the same again, by rows
+  std::vector<uint8_t> seen_;
   // Sorts the queue by mesh so that every pass can draw each mesh once.
   void sortInsts() {
-    std::stable_sort(insts.begin(), insts.end(), [](const Inst &a, const Inst &b) { return a.m < b.m; });
-    iv.clear();
+    struct Key {
+      const GpuMesh *m;
+      uint32_t i;
+    };
+    static std::vector<Key> key;
+    static std::vector<Inst> sorted;
+    const size_t n = insts.size();
+    key.clear();
+    bool done = true;
+    for (size_t i = 0; i < n; i++) {
+      done &= !i || insts[i - 1].m <= insts[i].m;
+      key.push_back({insts[i].m, (uint32_t)i});
+    }
+    if (!done) {
+      std::sort(key.begin(), key.end(), [](const Key &a, const Key &b) { return a.m != b.m ? a.m < b.m : a.i < b.i; });
+      sorted.clear();
+      for (const Key &k : key) sorted.push_back(insts[k.i]);
+      insts.swap(sorted);
+    }
     sph.clear();
+    for (auto *row : {&ballX, &ballY, &ballZ, &ballR}) row->assign((n + 3) & ~(size_t)3, 0.f);
+    seen_.resize((n + 3) & ~(size_t)3);
     for (auto &i : insts) {
       vec3 c = xform(i.x, i.m->c);
       float s = len(vec3{i.x.m[0], i.x.m[1], i.x.m[2]});
+      const size_t k = sph.size();
       sph.push_back({c.x, c.y, c.z, (len(i.m->h) + (i.def >= 0 ? .4f : 0)) * std::max(s, .01f)});
+      ballX[k] = c.x, ballY[k] = c.y, ballZ[k] = c.z, ballR[k] = sph[k].w;
     }
   }
   Veil veil;
@@ -5103,13 +5920,27 @@ struct Renderer {
   // vehicles and effects. The world owns the meshes until the next stream().
   // Only the main thread touches GL. Always join this frame before drawing it.
   struct WallJob {
-    std::mutex guard;
-    std::condition_variable changed;
-    std::thread worker;
-    bool pending = false, quit = false;
+    static const int BANDS = 4;
+    int left = 0;
     mat4 vp;
     vec3 eye;
+    float px = 0;
+    std::atomic<int> open{0};                          // bands of the veil still to be drawn
+    std::vector<std::pair<float, const vec3 *>> most;  // the walls that fill most of the view, with how much
   } walls;
+  // Then a helper looks what still things the main view shows. That holds for exactly the view and the fineness it was told.
+  struct Ahead {
+    Runs solid, glass;
+    std::vector<const GpuMesh *> from;
+    bool good = false;
+  } ahead;
+  float fineness(const View &v) const { return 2 * tanf(v.fov * .5f) / H * (lite ? 2.8f : 1.6f); }  // metres a pixel covers at one metre, and some
+  // What stands still moves into the shared pages as soon as it is on show. To be called when the lists are complete.
+  void house() {
+    for (auto *list : {&statics, &glassy})
+      for (const GpuMesh *m : *list) const_cast<GpuMesh *>(m)->house();
+    for (const Fade &q : fades) const_cast<GpuMesh *>(q.m)->house();
+  }
   struct Camera {
     mat4 P, Vm, VP;
     vec3 fwd, upv;
@@ -5125,112 +5956,307 @@ struct Renderer {
   }
   bool wallsStarted = false;  // set and consumed on the render thread
   void startWalls(const View &v) {
-    static const bool parallel = std::thread::hardware_concurrency() >= 4;
-    if (!parallel || statics.empty()) return;
-    if (!walls.worker.joinable()) {
-      walls.quit = false;
-      walls.worker = std::thread([this] {
-        std::unique_lock<std::mutex> l(walls.guard);
-        for (;;) {
-          walls.changed.wait(l, [&] { return walls.pending || walls.quit; });
-          if (walls.quit) break;
-          l.unlock();
-          hang(Cull(walls.vp, true), walls.vp, walls.eye);
-          l.lock();
-          walls.pending = false;
-          walls.changed.notify_one();
-        }
-      });
-    }
-    {
-      std::lock_guard<std::mutex> l(walls.guard);
-      walls.vp = camera(v).VP;
-      walls.eye = v.eye;
-      walls.pending = true;
-    }
+    if (!Team::hands() || statics.empty()) return;
+    walls.vp = camera(v).VP;
+    walls.eye = v.eye;
+    walls.px = fineness(v);
     wallsStarted = true;
-    walls.changed.notify_one();
+    gTeam.send([](void *who, int) {
+      Renderer &r = *(Renderer *)who;
+      r.choose(Cull(r.walls.vp, true), r.walls.vp, r.walls.eye);
+      r.walls.open = WallJob::BANDS;
+      for (int k = 0; k < WallJob::BANDS; k++) gTeam.send(drape, who, k, r.walls.left, true);
+    }, this, 0, walls.left);
+  }
+  static void drape(void *who, int band) {  // whoever is done last looks what shows beside the veil
+    Renderer &r = *(Renderer *)who;
+    r.hang(band, WallJob::BANDS);
+    if (r.walls.open.fetch_sub(1) == 1) r.lookAhead();
+  }
+  void lookAhead() {
+    const Cull view(walls.vp, true);
+    for (int f = 0; f < FM_N; f++) ahead.solid[f].clear(), ahead.glass[f].clear();
+    solids(ahead.from);
+    gather(ahead.solid, false, view, ahead.from.data(), ahead.from.size(), walls.eye, walls.px, 0, 1e9f, &veil);
+    gather(ahead.glass, false, view, glassy.data(), glassy.size(), walls.eye, walls.px, 0, 1e9f, &veil);
   }
   void stopWalls() {
-    if (!walls.worker.joinable()) return;
-    {
-      std::lock_guard<std::mutex> l(walls.guard);
-      walls.quit = true;
-    }
-    walls.changed.notify_one();
-    walls.worker.join();
+    gTeam.wait(walls.left);
     wallsStarted = false;
   }
-  ~Renderer() { stopWalls(); }
   std::vector<vec4> air_;                                // what FS_AIR needs: the lights in view that show in the air
-  void hang(const Cull &cu, const mat4 &vp, vec3 eye) {  // draws the veil from the walls that fill most of the view
-    struct Q {
-      float k;
-      const vec3 *p;
-    };
-    static std::vector<Q> w;
+  void choose(const Cull &cu, const mat4 &vp, vec3 eye) {  // the walls that fill most of the view: hang() then draws the veil from them
+    auto &w = walls.most;
     w.clear();
     veil.begin(vp);
     for (const GpuMesh *m : statics) {
-      if (m->wall.empty() || cu.out(m->c, m->h)) continue;
-      for (size_t i = 0; i < m->wall.size(); i += 3) {
-        const vec3 *p = &m->wall[i];
-        vec3 n = cross(p[1] - p[0], p[2] - p[0]), e = eye - p[0];
-        float f = dot(n, e);
-        if (f <= 0) continue;
-        vec3 c = (p[0] + p[1] + p[2]) / 3;
-        float d = std::max(4.f, len(c - eye) - .5f * sqrtf(len(n))), k = len(n) / (d * d);
-        if (k > .003f) w.push_back({k, p});
+      if (m->face.empty() || cu.out(m->c, m->h)) continue;
+      for (size_t i = 0; i < m->face.size(); i++) {
+        const WallFace &q = m->face[i];
+        const vec3 e = eye - q.c;
+        const float far_ = dot(e, e);
+        if (far_ > q.reach || dot(q.n, e) <= 0) continue;
+        const float d = std::max(4.f, sqrtf(far_) - q.r), k = 4 * q.r * q.r / (d * d);
+        if (k > WALL_LEAST) w.push_back({k, &m->wall[i * 3]});
       }
     }
     if (w.size() > 400) {
-      std::nth_element(w.begin(), w.begin() + 400, w.end(), [](const Q &a, const Q &b) { return a.k > b.k; });
+      std::nth_element(w.begin(), w.begin() + 400, w.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
       w.resize(400);
     }
-    for (auto &q : w) veil.wall(q.p);
-    veil.finish();
   }
+  void hang(int band, int bands) {  // one of so many bands of the veil, each a whole number of its blocks high
+    const int rows = Veil::VH / Veil::BK, a = rows * band / bands * Veil::BK, b = rows * (band + 1) / bands * Veil::BK;
+    for (auto &q : walls.most) veil.wall(q.second, a, b);
+    veil.finish(a, b);
+  }
+  // Where on a map of the sun something that moves has been drawn, in 32 by 32 squares: only those have to be taken from the kept map again.
+  struct Print {
+    static constexpr int N = 32;
+    uint32_t row[N] = {};
+    void mark(float x, float y, float rx, float ry) {  // middle and half size, in units of half the map
+      auto at = [](float f) { return (int)clampf((f + 1) * (N / 2), 0, N - 1); };
+      if (x + rx < -1 || x - rx > 1 || y + ry < -1 || y - ry > 1) return;
+      const uint32_t bits = (0xffffffffu >> (N - 1 - at(x + rx))) & (0xffffffffu << at(x - rx));
+      for (int i = at(y - ry), e = at(y + ry); i <= e; i++) row[i] |= bits;
+    }
+    void box(const mat4 &M, vec3 c, vec3 h, float more) {
+      const float *m = M.m;
+      mark(m[0] * c.x + m[4] * c.y + m[8] * c.z + m[12], m[1] * c.x + m[5] * c.y + m[9] * c.z + m[13], fabsf(m[0]) * (h.x + more) + fabsf(m[4]) * (h.y + more) + fabsf(m[8]) * (h.z + more),
+           fabsf(m[1]) * (h.x + more) + fabsf(m[5]) * (h.y + more) + fabsf(m[9]) * (h.z + more));
+    }
+    // The same for a box that has been turned and moved by X.
+    void body(const mat4 &M, const mat4 &X, vec3 c, vec3 h, float more) {
+      const float *m = M.m, *x = X.m;
+      float at[2], half_[2];
+      for (int k = 0; k < 2; k++) {
+        const vec3 u{m[k], m[4 + k], m[8 + k]};
+        const float a = u.x * x[0] + u.y * x[1] + u.z * x[2], b = u.x * x[4] + u.y * x[5] + u.z * x[6], d = u.x * x[8] + u.y * x[9] + u.z * x[10];
+        at[k] = a * c.x + b * c.y + d * c.z + u.x * x[12] + u.y * x[13] + u.z * x[14] + m[12 + k];
+        half_[k] = fabsf(a) * h.x + fabsf(b) * h.y + fabsf(d) * h.z + more * len(u);
+      }
+      mark(at[0], at[1], half_[0], half_[1]);
+    }
+    void add(const Print &o) {
+      for (int i = 0; i < N; i++) row[i] |= o.row[i];
+    }
+    // As few rectangles as it takes without much ado: x, y, end of x, end of y, six bits each. More than most: one for everything.
+    int rects(int *o, int most) const {
+      struct Open {
+        int x, e, y;
+      } open_[N];
+      int n = 0, no = 0;
+      for (int y = 0; y <= N; y++) {
+        const uint32_t r = y < N ? row[y] : 0;
+        Open cur[N];
+        int nc = 0;
+        for (int x = 0; x < N;) {
+          if (!(r >> x & 1)) {
+            x++;
+            continue;
+          }
+          int e = x;
+          while (e < N && r >> e & 1) e++;
+          cur[nc++] = {x, e, y};
+          x = e;
+        }
+        for (int i = 0; i < no; i++) {
+          bool on = false;
+          for (int k = 0; k < nc; k++)
+            if (cur[k].x == open_[i].x && cur[k].e == open_[i].e) cur[k].y = open_[i].y, on = true;
+          if (on) continue;
+          if (n == most) return o[0] = 32 << 12 | 32 << 18, 1;
+          o[n++] = open_[i].x | open_[i].y << 6 | open_[i].e << 12 | y << 18;
+        }
+        no = nc;
+        std::copy(cur, cur + nc, open_);
+      }
+      return n;
+    }
+  };
+  // Which casters a map of the sun can do without: those that stand wholly where the finer map before it is asked, and those whose shadow falls beside the picture
+  // and beside what the puddles show.
+  struct Shade {
+    const Cull *view, *mirror;
+    vec3 sun;  // towards it
+    const mat4 *finer = nullptr, *map = nullptr;
+    Print *print = nullptr;  // gets the place of all that is not left out
+    bool beside(const Cull &cu, vec3 c, vec3 end, float r) const {
+      for (int i = 0; i < cu.n; i++) {
+        const vec4 &q = cu.p[i];
+        if (std::max(q.x * c.x + q.y * c.y + q.z * c.z, q.x * end.x + q.y * end.y + q.z * end.z) + q.w < -r - .6f) return true;
+      }
+      return false;
+    }
+    bool idle(vec3 c, float r) const {
+      if (finer) {
+        const float *m = finer->m, k = (r + .3f) * sqrtf(m[0] * m[0] + m[4] * m[4] + m[8] * m[8]);
+        const float x = m[0] * c.x + m[4] * c.y + m[8] * c.z + m[12], y = m[1] * c.x + m[5] * c.y + m[9] * c.z + m[13];
+        if (std::max(fabsf(x), fabsf(y)) + k < .88f) return true;
+      }
+      const vec3 end = c - sun * (std::max(0.f, c.y + r + 8) / sun.y);  // where the shadow has reached the lowest ground
+      return beside(*view, c, end, r) && (!mirror || beside(*mirror, c, end, r));
+    }
+  };
   // Instances inside a view, grouped by mesh and detail. small and fine as in see(); whole things below these sizes go as well.
-  std::vector<Batch> pick(const Cull &cu, vec3 eye, float small, float fine = 0, float maxD = 1e9f, const Veil *veil = nullptr, int only = -1) {
+  std::vector<Batch> pick(const Cull &cu, vec3 eye, float small, float fine = 0, float maxD = 1e9f, const Veil *veil = nullptr, int only = -1, int who = EYE,
+                          const Shade *shade = nullptr) {
     std::vector<Batch> o;
     o.reserve(128);
-    static std::vector<InstV> by[LODS];
-    for (size_t i = 0; i < insts.size();) {
+    static std::vector<uint32_t> by[LODS];
+    const size_t count = insts.size();
+    cu.balls(ballX.data(), ballY.data(), ballZ.data(), ballR.data(), count, seen_.data());
+    for (size_t i = 0; i < count;) {
+      if (!seen_[i]) {
+        i++;
+        continue;
+      }
       const GpuMesh *m = insts[i].m;
-      for (; i < insts.size() && insts[i].m == m; i++) {
-        if (only >= 0 && insts[i].thin != only) continue;
+      for (; i < count && insts[i].m == m; i++) {
+        if (!seen_[i] || (only >= 0 && insts[i].thin != only) || !(insts[i].show & who)) continue;
         const vec4 &s = sph[i];
         vec3 c{s.x, s.y, s.z};
         float d = std::max(0.f, len(c - eye) - s.w), sz = std::max(fine, small * d);
-        if (s.w * 2 < sz || d > maxD || cu.out(c, s.w) || (veil && veil->hides(c, {s.w, s.w, s.w}))) continue;
-        const Inst &q = insts[i];
-        InstV v{};
-        for (int r = 0; r < 3; r++)
-          for (int k = 0; k < 4; k++) v.m[r * 4 + k] = q.x.m[k * 4 + r];
-        v.tint[0] = q.tint.x;
-        v.tint[1] = q.tint.y;
-        v.tint[2] = q.tint.z;
-        v.tint[3] = q.tint.w;
-        v.def = (float)(q.def + 1);
-        v.was = (float)i;
+        if (s.w * 2 < sz || d > maxD || (veil && veil->hides(c, {s.w, s.w, s.w})) || (shade && shade->idle(c, s.w))) continue;
+        if (shade) shade->print->body(*shade->map, insts[i].x, m->c, m->h, insts[i].def >= 0 ? .4f : .12f);
+        if (who == SUN0 && insts[i].tint.w > 0 && s.w > 1.2f) sz = std::max(sz, LOD_SIZE[1]);  // the shadow of a car does not show its trim
         // Preserve the trim and lamps on nearby cars even at low render scales.
-        if (only == 0 && q.tint.w > 0 && d < 9) sz = std::min(sz, .055f);
-        by[level(sz)].push_back(v);
+        if (only == 0 && insts[i].tint.w > 0 && d < 9) sz = std::min(sz, .055f);
+        by[level(sz)].push_back((uint32_t)i);
       }
-      for (int l = 0; l < LODS; l++)
-        if (!by[l].empty()) {
-          if (m->n) o.push_back({m, (int)iv.size(), (int)by[l].size(), l});
-          iv.insert(iv.end(), by[l].begin(), by[l].end());
-          by[l].clear();
+      for (int l = 0; l < LODS; l++) {
+        if (by[l].empty()) continue;
+        uint32_t fams = 0;
+        for (auto &q : m->ch)
+          if (q.n[l]) fams |= 1u << q.fam;
+        if (m->n && fams) {
+          o.push_back({m, (int)iv.size(), (int)by[l].size(), l, fams});
+          for (uint32_t k : by[l]) {
+            const Inst &q = insts[k];
+            iv.emplace_back();
+            InstV &v = iv.back();
+            for (int r = 0; r < 3; r++)
+              for (int j = 0; j < 4; j++) v.m[r * 4 + j] = q.x.m[j * 4 + r];
+            v.tint[0] = q.tint.x;
+            v.tint[1] = q.tint.y;
+            v.tint[2] = q.tint.z;
+            v.tint[3] = q.tint.w;
+            v.def = (float)(q.def + 1);
+            v.was = (float)k;
+          }
         }
+        by[l].clear();
+      }
     }
     return o;
   }
-  void play(const std::vector<Batch> &b, int f) const {
-    for (auto &q : b) {
-      const bool known = q.at < wasN;
-      q.m->instances(ivb, (size_t)q.at * sizeof(InstV), q.n, f, q.lod, known ? wvb : 0, (size_t)q.at * sizeof(WasV));
+  // The draws of such lists, for the card to read: laid down when a pass first asks for a list, family by family.
+  struct Laid {
+    int at;    // its first instance, which no other list has
+    size_t n;  // how many batches
+    uint32_t from[FM_N + 1];
+  };
+  std::vector<DrawV> orders;
+  std::vector<Laid> laid;
+  GLuint orderVb = 0;
+  size_t orderRoom = 0, sent = 0;
+  GpuMesh depot;  // stands for the whole depot: its buffers with the attributes of instances
+  const Laid &lay(const std::vector<Batch> &b) {
+    for (const Laid &l : laid)
+      if (l.at == b[0].at && l.n == b.size()) return l;
+    static std::vector<DrawV> by[FM_N];
+    for (const Batch &q : b) {
+      const Depot::Slot &s = q.m->slot;
+      if (!s.fresh) gDepot.put(q.m->vb, q.m->ib, q.m->nv, q.m->ni, q.m->slot);
+      for (const Chunk &c : q.m->ch)
+        if (c.n[q.lod]) by[row(c.fam)].push_back({(GLuint)c.n[q.lod], (GLuint)q.n, s.i + (GLuint)c.first[q.lod], (GLint)s.v, (GLuint)q.at});
     }
+    Laid l{b[0].at, b.size(), {}};
+    for (int k = 0; k < FM_N; k++) {
+      l.from[k] = (uint32_t)orders.size();
+      orders.insert(orders.end(), by[k].begin(), by[k].end());
+      by[k].clear();
+    }
+    l.from[FM_N] = (uint32_t)orders.size();
+    laid.push_back(l);
+    return laid.back();
+  }
+  void sendOrders() {
+    if (sent == orders.size()) return;
+    if (!orderVb) glGenBuffers(1, &orderVb);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, orderVb);
+    if (!sent || orders.size() > orderRoom) {
+      orderRoom = std::max(orderRoom, orders.size() * 2);
+      glBufferData(GL_DRAW_INDIRECT_BUFFER, (GLsizeiptr)(orderRoom * sizeof(DrawV)), nullptr, GL_STREAM_DRAW);
+      sent = 0;
+    }
+    glBufferSubData(GL_DRAW_INDIRECT_BUFFER, (GLintptr)(sent * sizeof(DrawV)), (GLsizeiptr)((orders.size() - sent) * sizeof(DrawV)), &orders[sent]);
+    sent = orders.size();
+  }
+  // Draws one family of a list, or all from f to last in the order of row().
+  void play(const std::vector<Batch> &b, int f, int last_ = -1) {
+    if (b.empty()) return;
+    if (const DrawMany many = drawMany()) {
+      const Laid &l = lay(b);
+      const uint32_t from = l.from[row(f)], to = l.from[row(last_ < 0 ? f : last_) + 1];
+      if (from == to) return;
+      sendOrders();
+      if (!gDepot.vao || !depot.vaoI) {
+        depot.vb = gDepot.vb, depot.ib = gDepot.ib;
+        depot.layoutI(depot.vaoI);
+        gDepot.vao = depot.vaoI;
+      } else
+        glBindVertexArray(depot.vaoI);
+      depot.aim(ivb, 0, multi ? 0 : wvb);
+      many(GL_TRIANGLES, GL_UNSIGNED_INT, (const void *)(from * sizeof(DrawV)), (GLsizei)(to - from), 0);
+      return;
+    }
+    if (last_ >= 0 && last_ != f) {
+      for (int k = 0; k < FM_N; k++)
+        if (row(k) >= row(f) && row(k) <= row(last_)) play(b, k);
+      return;
+    }
+    const GpuMesh *last = nullptr;
+    bool bound = false;
+    for (auto &q : b) {
+      if (!(q.fams >> f & 1)) continue;
+      if (q.m != last) last = q.m, bound = false;
+      q.m->instances(ivb, (size_t)q.at, q.n, f, q.lod, multi ? 0 : wvb, bound);  // only the main view reads where they were, and only it has these rows
+    }
+  }
+
+  // Lays down the depth of the main view before its colours, so that the costly shaders run little more than once a pixel: the still things that see() has found, small
+  // parts and leaves only nearby, and of the others those that hide more than they cost. Both programs place a corner alike to the last bit; the small offset is for a
+  // driver that does not. turn: the number of the picture as the scene shader gets it, by which leaves and fences thin out; 0: smooth edges, which are left to it.
+  void lay(const mat4 &vp, vec3 eye, float turn, const std::vector<Batch> &b) {
+    static std::vector<Batch> big;
+    big.clear();
+    for (auto &q : b) {
+      uint32_t corners = 0;
+      for (auto &c : q.m->ch)
+        if (c.fam != FM_CUT && c.fam != FM_PANE) corners += c.n[q.lod];
+      // How much of the view they fill, as the square of size over distance: a pixel is about 1e-6 of it, and hidden once saves the card as much time as a corner or two cost.
+      const float r2 = len2(q.m->h);
+      float fills = 0;
+      for (int i = q.at; i < q.at + q.n; i++) fills += r2 / std::max(r2, len2(vec3{iv[i].m[3], iv[i].m[7], iv[i].m[11]} - eye));
+      if (fills > .0025f + (float)corners * (float)q.n * 2e-7f) big.push_back(q);
+    }
+    for (int k = 0; k < 3; k++) glColorMaski(k, 0, 0, 0, 0);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(.02f, 1.f);
+    static const int from[] = {FM_WALL, FM_BASE, FM_CUT}, to[] = {FM_GROUND, FM_DEEP, FM_CUT};
+    for (int k = 0; k < (turn > 0 ? 3 : 2); k++) {  // closed bodies, what is seen from both sides, what has holes
+      Prog &p = k == 2 ? keep : depth;
+      p.use();
+      p.m("uVP", vp);
+      p.f("uGust", gTime);
+      if (k == 2) p.f("uTurn", turn);
+      solidSides(from[k], false);
+      play(from[k], to[k], 60);
+      play(big, from[k], to[k]);
+    }
+    glDisable(GL_POLYGON_OFFSET_FILL);
+    for (int k = 0; k < 3; k++) glColorMaski(k, 1, 1, 1, 1);
   }
 
   // A local, scene-linear reflection of the real skyline, street and signs.
@@ -5240,9 +6266,22 @@ struct Renderer {
     static constexpr int side = 192;
     GLuint fb = 0, cube = 0, depth = 0;
     vec3 at;
-    int face = 0, age = 0;
+    int face = 0, age = 0, idle = 0;
     float hour = -100, weight = 0;
-    bool failed = false;
+    bool failed = false, sound = false;  // sound: the graphics have said that they can draw into it. Asked once, for a driver on a thread of its own has to catch up first
+    int due = 0;    // so many sides are drawn one after another
+    float lit = 0;  // the light about when that began
+    // While the car has hardly moved since the last side its picture will do as it is. A side now and then keeps up with the lights of the street. When there is suddenly more or
+    // less light about (glow) or another hour all sides go round once: a flash must not stay behind in the paint.
+    bool rests(vec3 eye, float glow) {
+      if (fabsf(glow - lit) > lit * .12f + .5f) lit = glow, due = 6 + (6 - face) % 6;
+      if (age < 16 || len(eye - at) > .16f || fabsf(hour - gEnv.hour) > .3f || due > 0 || ++idle % 4 == 0) {
+        due = std::max(due - 1, 0);
+        return false;
+      }
+      Renderer::tex(TU_D, GL_TEXTURE_CUBE_MAP, cube);
+      return true;
+    }
     bool start(vec3 eye) {
       if (failed) return false;
       if (!fb) {
@@ -5267,7 +6306,7 @@ struct Renderer {
       hour = gEnv.hour;
       glBindFramebuffer(GL_FRAMEBUFFER, fb);
       glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, cube, 0);
-      if (!age && glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+      if (!sound && !(sound = glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE)) {
         failed = true;
         glBindFramebuffer(GL_FRAMEBUFFER, 0);
         return false;
@@ -5318,15 +6357,25 @@ struct Renderer {
   }
 
   // ---- shadows ---------------------------------------------------------------
-  // Cascade 0 hugs the player and is drawn afresh. The still parts of 1 and 2 are kept and only the moving things added; 3 covers the skyline and holds nothing
-  // that moves.
+  // Cascade 0 hugs the player. The still parts of 0, 1 and 2 are kept and only the moving things added; 3 covers the skyline and holds nothing that moves.
   bool farTurn = false;
   struct Casc {
     mat4 M;
     vec3 at{1e9f, 0, 0}, sun;
-    int ver = -1, age = 0;
+    int ver = -1, rest = 0, age = 0, late = 0;
+    uint32_t still = 0;  // what stands on it, see standsOn
   };
+  uint32_t standsOn(const mat4 &M) const {  // another number as soon as a mesh that reaches into this map is made anew, comes or goes
+    const Cull cu(M, false);
+    uint32_t sum = 1;
+    for (const GpuMesh *m : statics)
+      if (m->n && !cu.out(m->c, m->h)) sum += m->made * 2654435761u ^ m->made >> 7;
+    return sum;
+  }
   Casc cs[CASC];
+  Print printed[3];  // where the maps hold something that moves
+  static constexpr float LOOSE = .08f;  // how far the player may stray from the middle of cascade 0 before it is drawn anew, in units of half its size
+  vec3 focusWas;
   mat4 sunView(vec3 ctr, vec3 sn, float r) const {  // orthographic, snapped to whole texels so that edges hold still while the camera moves
     const float D = r > 300 ? 2200.f : 420.f;
     mat4 L = mLook(ctr + sn * D, ctr, {0, 1, 0});
@@ -5336,23 +6385,83 @@ struct Renderer {
     L.m[13] -= fmodf(o.y, tx);
     return mOrtho(-r, r, -r, r, 1, D * 2 + 60) * L;
   }
-  void cast(const mat4 &vp, bool still_, const std::vector<Batch> *moving, float fine) {
+  // What belongs to the tiles and stirs in the wind close to the player. It is drawn anew each time, all else on cascade 0 that stands still is kept.
+  struct {
+    std::vector<Run> runs, firm;  // firm: fences and the like, which are cut out as well but stand still
+    Print print;
+  } leaves;
+  void findLeaves(const mat4 &M) {
+    const Cull cu(M, false);
+    leaves.runs.clear();
+    leaves.firm.clear();
+    leaves.print = Print();
+    for (const GpuMesh *m : statics) {
+      if (!m->n || cu.out(m->c, m->h)) continue;
+      for (const Chunk &q : m->ch) {
+        if (q.fam != FM_CUT || !q.n[0] || cu.out(q.c, q.h)) continue;
+        (q.stirs ? leaves.runs : leaves.firm).push_back({m->vao, q.first[0] + m->pageI, q.n[0], (GLint)m->pageV, 0});
+        if (q.stirs) leaves.print.box(M, q.c, q.h, .15f);
+      }
+    }
+  }
+  // Takes the squares of a map in which something has moved from the kept one again, or all of it.
+  void again(int c, const Print &p, bool all) {
+    int o[260] = {};
+    const int n = all ? (o[0] = 32 << 12 | 32 << 18, 1) : p.rects(o, 256);
+    if (!n) return;
+    tex(TU_SHADOW, GL_TEXTURE_2D_ARRAY, keepTex);
+    restore.use();
+    restore.i("uLayer", c);
+    glUniform4iv(restore.u("uRun"), (n + 3) / 4, o);
+    glBindVertexArray(emptyVao);
+    glDepthFunc(GL_ALWAYS);
+    glDrawArrays(GL_TRIANGLES, 0, n * 6);
+    glDepthFunc(GL_LEQUAL);
+    tex(TU_SHADOW, GL_TEXTURE_2D_ARRAY, 0);
+  }
+  enum Cast { SOLID = 1, LEAVES = 2, MOVING = 4 };  // all that belongs to the tiles, without and with what stirs in the wind; the mesh of those who move
+  void cast(const mat4 &vp, bool still_, const std::vector<Batch> *moving, float fine) { cast(vp, Cast((still_ ? SOLID | LEAVES : 0) | (moving ? MOVING : 0)), moving, fine); }
+  // Those who move, one by one: whoever throws a shadow into the picture and is not in a finer map.
+  void seeMoving(const Cull &cu, const Shade &sh, bool stirring) {
+    for (auto &r : runs) r.clear();
+    if (stirring) runs[FM_CUT] = leaves.runs;
+    if (dyn.n)
+      for (const Chunk &q : dyn.ch) {
+        if (!q.n[0] || cu.out(q.c, q.h) || sh.idle(q.c, len(q.h))) continue;
+        sh.print->box(*sh.map, q.c, q.h, .05f);
+        auto &r = runs[q.fam];
+        if (!r.empty() && r.back().vao == dyn.vao && r.back().first + r.back().n == q.first[0])
+          r.back().n += q.n[0];
+        else
+          r.push_back({dyn.vao, q.first[0], q.n[0], 0});
+      }
+  }
+  void cast(const mat4 &vp, Cast what, const std::vector<Batch> *things, float fine, const Shade *shade = nullptr) {
     Cull cu(vp, false);
     static std::vector<const GpuMesh *> dy;
     dy = {&dyn};
     for (int k = 0; k < 2; k++) {
-      if (k ? !moving : !still_) continue;
-      see(cu, k ? dy : statics, {0, 0, 0}, 0, k ? 0 : fine);
+      if (!(what & (k ? MOVING : SOLID | LEAVES))) continue;
+      if (k && shade)
+        seeMoving(cu, *shade, shade->map == &fr.sh[0]);
+      else
+        see(cu, k ? dy : statics, {0, 0, 0}, 0, k ? 0 : fine);
+      if (what == SOLID) runs[FM_CUT] = leaves.firm;
       for (int cut = 0; cut < 2; cut++) {
+        const bool own = k || what & SOLID, more = things && (k || !(what & MOVING));
+        if (!own && !more) continue;
+        if (shade && things->empty() && (cut ? runs[FM_CUT].empty() : runs[FM_BASE].empty() && runs[FM_WALL].empty() && runs[FM_RICH].empty() && runs[FM_DEEP].empty())) continue;
         Prog &p = cut ? depthCut : depth;
         p.use();
         p.m("uVP", vp);
         p.f("uGust", gTime);
         for (int f : {(int)FM_BASE, (int)FM_WALL, (int)FM_RICH, (int)FM_DEEP, (int)FM_CUT})
           if ((f == FM_CUT) == (cut == 1)) {
+            if (f == FM_RICH || f == FM_DEEP) continue;  // together with the first
+            const int last = f == FM_BASE ? (int)FM_DEEP : f;
             solidSides(f, false);
-            play(f);
-            if (k) play(*moving, f);
+            if (own) play(f, last);
+            if (more) play(*things, f, last);
           }
       }
     }
@@ -5522,18 +6631,28 @@ struct Renderer {
       float k = 0;  // how much it counts, so that a lamp which leaves the few does not blink
       bool fresh = false, asked = false;
       How how = KEPT;
+      vec3 p;
+      float wide = 1;  // half the width of what it lights a metre away
       std::vector<Batch> in;
+    };
+    struct Stay {  // a thing among the instances that stands still: it is in the store with the walls
+      size_t key;
+      int lod;
+      bool there;
     };
     struct Slot {
       vec3 p, d;  // where the map was drawn from
       float cone = -9;
-      size_t seen = 0;
+      size_t seen = 0, moved = 0;  // the walls that are in the store, and what moves in the map
+      int rect[4] = {0, 0, 0, 0};  // where the map differs from the store: x, y from and to
       int age = 0;
       bool used = false;
       vec3 at;  // where the lamp was last
       mat4 M;
       int old = 0;
-      bool bare = false;  // nothing that moves is in the map
+      std::vector<Stay> stay;     // by key
+      int rested = 0, calm = 0;  // for how many pictures there have been others that could go there, and from which picture on they may
+      int late = 0;              // how often other walls had to wait for their turn to go there
     } slot[N];
     int side = 0;
     GLuint tex = 0, keep = 0, fb[N] = {}, keepFb[N] = {};
@@ -5616,9 +6735,12 @@ struct Renderer {
         q.k = l.shadow ? 1 : sat((c.k / std::max(beam(l) ? std::max(next_, nextBeam) : next_, 1e-4f) - 1) / .35f);
         const float half = l.cone > 0 ? std::min(acosf(std::min(l.cone, .999f)) * 1.04f, 1.22f) : 1.24f;
         q.M = mPersp(half * 2, 1, l.shadow ? .42f : l.cone > 0 ? .3f : .16f, l.r) * mLook(l.p, l.p + d, fabsf(d.y) > .95f ? vec3{1, 0, 0} : vec3{0, 1, 0});
+        q.p = l.p;
+        q.wide = tanf(half);
         auto &sl = S.slot[at];
         sl.at = l.p;
         if (turn == 1 && !indoor && !l.shadow) q.how = LampShadows::OLD;  // unless it is its turn
+        if (!turn) q.M = sl.M;  // the walls in the store were drawn with this one. Turning a lamp on the spot moves no shadow
         S.cast.push_back(q);
         if (turn == 2) sl.old = 0, sl.used = true, sl.cone = l.cone;
         if (turn && q.how != LampShadows::OLD) sl.p = l.p, sl.d = d, sl.M = q.M, sl.seen = 0;
@@ -5640,11 +6762,125 @@ struct Renderer {
     for (int s = 0; s < LampShadows::N; s++) S.slot[s].age = taken[s] ? 0 : std::min(S.slot[s].age + 1, 9999);
   }
   void lampPlan(vec3 eye) {
-    for (auto &q : lampSh.cast)  // coarser for all but the one that was asked for
-      if (q.how != LampShadows::OLD) q.in = pick(Cull(q.M, true), eye, q.asked ? .003f : .006f, q.asked ? .015f : .03f);
+    int others = 0;
+    for (auto &q : lampSh.cast)  // under all lamps but the strongest every other picture will do for what moves
+      if (q.how == LampShadows::KEPT && !q.asked && !q.fresh && others++ && ((pictures + others) & 1) && lampSh.slot[q.layer].seen) q.how = LampShadows::OLD;
+    for (auto &q : lampSh.cast) {  // coarser for all but the one that was asked for. Under a lamp that hangs still it does not depend on where the eye is, so that what stands there can stay in the store
+      if (q.how == LampShadows::OLD) continue;
+      const bool hangs = q.how == LampShadows::KEPT && !q.asked && lampSh.side;
+      q.in = pick(Cull(q.M, true).ends(q.M), hangs ? q.p : eye, hangs ? 3 * q.wide / lampSh.side : q.asked ? .003f : .006f, q.asked ? .015f : !indoor || (hangs && len(q.p - eye) > 14) ? .06f : .03f, 1e9f, nullptr, -1, LAMP);  // in the street a point of the map is four centimetres wide on the ground
+    }
+  }
+  // What moves in the light of a lamp: a number that stays the same as long as all of it stands still, and the part of the map it takes up.
+  size_t lampStir(const LampShadows::Cast &q, const Cull &cu, int side, int *rect) const {
+    float lo[2] = {1, 1}, hi[2] = {-1, -1};
+    const float *m = q.M.m;
+    const float zoom = 1 / q.wide;
+    auto add = [&](vec3 c, float r) {
+      const float w = m[3] * c.x + m[7] * c.y + m[11] * c.z + m[15];
+      for (int k = 0; k < 2; k++) {
+        const float at = m[k] * c.x + m[4 + k] * c.y + m[8 + k] * c.z + m[12 + k], R = r * zoom, a = at - R, b = at + R;
+        if (w - r < .05f) {
+          lo[k] = -1, hi[k] = 1;
+          continue;
+        }
+        lo[k] = std::min(lo[k], a / (a < 0 ? w - r : w + r));
+        hi[k] = std::max(hi[k], b / (b > 0 ? w - r : w + r));
+      }
+    };
+    size_t h = 1469598103934665603ull;
+    for (const Batch &b : q.in) {
+      h = ((h ^ (size_t)b.m ^ (size_t)b.lod << 4) * 1099511628211ull ^ b.m->made) * 1099511628211ull;
+      bool leaves = false;
+      for (const Chunk &c : b.m->ch) leaves |= c.fam == FM_CUT;
+      if (leaves) h = (h ^ (size_t)pictures) * 1099511628211ull;  // these stir in the wind
+      for (int i = b.at; i < b.at + b.n; i++) {
+        const InstV &v = iv[(size_t)i];
+        uint32_t w[13];
+        memcpy(w, v.m, 48);
+        memcpy(w + 12, &v.def, 4);
+        for (uint32_t x : w) h = (h ^ x) * 1099511628211ull;
+        const vec4 &s = sph[(size_t)v.was];
+        add({s.x, s.y, s.z}, s.w);
+      }
+    }
+    if (dyn.n)
+      for (const Chunk &c : dyn.ch)
+        if (!cu.out(c.c, c.h)) h = ((h ^ (c.look && (indoor || c.fam != FM_CUT) ? c.look : (size_t)pictures)) * 1099511628211ull ^ (size_t)c.n[0]) * 1099511628211ull, add(c.c, len(c.h));
+    for (int k = 0; k < 2; k++) {
+      rect[k] = std::max(0, (int)floorf((lo[k] * .5f + .5f) * side) - 2);
+      rect[k + 2] = std::min(side, (int)ceilf((hi[k] * .5f + .5f) * side) + 2);
+      if (rect[k + 2] <= rect[k]) rect[0] = rect[1] = rect[2] = rect[3] = 0;
+    }
+    return h;
+  }
+  // Most instances are furniture that never moves. Sorts those in the light of a lamp: held are in the store, rest have not moved since the last picture and could be, the others stay in q.in.
+  // Returns whether all that is in the store still stands there, in no less detail than wanted now.
+  bool lampRest(LampShadows::Cast &q, LampShadows::Slot &s, std::vector<Batch> &held, std::vector<Batch> &rest, std::vector<LampShadows::Stay> &keys) const {
+    static std::vector<Batch> top;
+    top.clear(), held.clear(), rest.clear(), keys.clear();
+    for (auto &k : s.stay) k.there = false;
+    auto put = [](std::vector<Batch> &to, const Batch &b, int i) {
+      if (!to.empty() && to.back().m == b.m && to.back().lod == b.lod && to.back().at + to.back().n == i) {
+        to.back().n++;
+        return;
+      }
+      to.push_back(b);
+      to.back().at = i, to.back().n = 1;
+    };
+    const bool known = !multi && instWas.size() == insts.size();
+    for (const Batch &b : q.in) {
+      bool still_ = known && b.m->made <= lampMade[(pictures + (b.m->live ? 8 : 31)) & 31];  // not a body that is bent anew every few pictures
+      for (const Chunk &c : b.m->ch) still_ &= indoor || c.fam != FM_CUT;  // nor leaves in the wind
+      for (int i = b.at; i < b.at + b.n; i++) {
+        const InstV &v = iv[(size_t)i];
+        const size_t w = (size_t)v.was;
+        if (!still_ || v.def > 0 || sph[w].w < .25f || memcmp(&insts[w].x, &instWas[w], sizeof(mat4))) {
+          put(top, b, i);
+          continue;
+        }
+        size_t h = ((1469598103934665603ull ^ (size_t)b.m) * 1099511628211ull ^ b.m->made) * 1099511628211ull;
+        uint32_t x[12];
+        memcpy(x, v.m, 48);
+        for (uint32_t k : x) h = (h ^ k) * 1099511628211ull;
+        auto at = std::lower_bound(s.stay.begin(), s.stay.end(), h, [](const LampShadows::Stay &a, size_t k) { return a.key < k; });
+        const bool in = at != s.stay.end() && at->key == h && b.lod >= at->lod;
+        if (in) at->there = true;
+        put(in ? held : rest, b, i);
+        keys.push_back({h, b.lod, true});
+      }
+    }
+    q.in.swap(top);
+    return std::all_of(s.stay.begin(), s.stay.end(), [](const LampShadows::Stay &k) { return k.there; });
+  }
+  uint32_t lampMade[32] = {};  // the last mesh that was made by each of the last pictures
+  // The depth of what stands (walls) or moves in the light of a lamp, things come with whichever is last. Detail that is finer than the points of the map is left out.
+  void lampCast(const LampShadows::Cast &q, const Cull &cu, bool walls, bool moving, const std::vector<Batch> &things, float fine = .02f) {
+    static std::vector<const GpuMesh *> dy;
+    dy.assign(1, &dyn);
+    for (int k = 0; k < 2; k++) {
+      if (!(k ? moving : walls)) continue;
+      see(cu, k ? dy : statics, q.p, k ? 0 : 3 * q.wide / lampSh.side, k ? 0 : fine);
+      for (int cut = 0; cut < 2; cut++) {
+        Prog &p = cut ? depthCut : depth;
+        p.use();
+        p.m("uVP", q.M);
+        p.f("uGust", gTime);
+        for (int f : {(int)FM_BASE, (int)FM_WALL, (int)FM_RICH, (int)FM_DEEP, (int)FM_CUT})
+          if ((f == FM_CUT) == (cut == 1)) {
+            if (f == FM_RICH || f == FM_DEEP) continue;  // together with the first
+            const int last = f == FM_BASE ? (int)FM_DEEP : f;
+            solidSides(f, false);
+            play(f, last);
+            if (k == moving) play(things, f, last);
+          }
+      }
+    }
+    glDisable(GL_CULL_FACE);
   }
   void lampDraw() {
     LampShadows &S = lampSh;
+    lampMade[pictures & 31] = GpuMesh::serial;
     if (!S.side) {
       S.side = software ? 512 : 1024;
       for (int k = 0; k < 2; k++) {
@@ -5676,41 +6912,64 @@ struct Renderer {
       return;
     }
     tex(TU_LAMPSH, GL_TEXTURE_2D_ARRAY, 0);
-    size_t sum = (size_t)statVer * 7919;  // changes when anything of the building does
-    for (const GpuMesh *m : statics) sum = sum * 31 + (size_t)m->vb * 131 + (size_t)m->n;
     glEnable(GL_DEPTH_TEST);
     glDepthMask(GL_TRUE);
     glEnable(GL_POLYGON_OFFSET_FILL);
     glPolygonOffset(1.4f, 2.f);
     glDisable(GL_DEPTH_CLAMP);
     glViewport(0, 0, S.side, S.side);
-    int others = 0;
+    static std::vector<Batch> held, rest;
+    static std::vector<LampShadows::Stay> keys;
+    bool anew = false;  // the store of one lamp a picture is made anew, the others wait their turn, but only once: a fresh hole in a wall lies in the shadow of what was there
     for (auto &q : S.cast) {
       auto &s = S.slot[q.layer];
       if (q.how == LampShadows::OLD) continue;
-      const bool bare = q.in.empty() && (!dyn.n || Cull(q.M, true).out(dyn.c, dyn.h));
-      if (q.how == LampShadows::KEPT && !q.fresh && s.seen == sum) {
-        if (bare && s.bare) continue;
-        if (!q.asked && others++ && ((pictures + others) & 1)) continue;  // under all lamps but the strongest every other picture will do for what moves
-      }
-      s.bare = bare;
+      const Cull cu = Cull(q.M, true).ends(q.M);
       if (q.how == LampShadows::WHOLE) {
         glBindFramebuffer(GL_FRAMEBUFFER, S.fb[q.layer]);
         glClear(GL_DEPTH_BUFFER_BIT);
-        cast(q.M, true, &q.in, indoor ? .02f : .06f);
+        lampCast(q, cu, true, true, q.in, indoor ? .02f : .06f);
+        s.seen = 0;
         continue;
       }
-      if (q.fresh || s.seen != sum) {
+      size_t sum = 1;  // changes when anything does that this lamp shines on
+      for (const GpuMesh *m : statics)
+        if (m->n && !cu.out(m->c, m->h)) sum = sum * 31 + m->made;
+      if (q.fresh || !s.seen) s.stay.clear(), s.calm = 0;
+      const bool holds = lampRest(q, s, held, rest, keys);
+      s.rested = rest.empty() ? 0 : s.rested + 1;
+      const bool store = q.fresh || !s.seen || !holds || (s.seen != sum && (!anew || ++s.late > 1)) || (s.rested > 20 && pictures > s.calm && !anew);
+      if (store) {
+        if (!holds) s.calm = pictures + (pictures < s.calm + 20 ? 90 : 0);  // things come and go here all the time: only the walls then, for a while
+        if (pictures < s.calm) keys.clear();
+        for (auto *more : {&held, &rest})
+          if (pictures < s.calm) q.in.insert(q.in.end(), more->begin(), more->end()), more->clear();
+        held.insert(held.end(), rest.begin(), rest.end());
+        std::sort(keys.begin(), keys.end(), [](const LampShadows::Stay &a, const LampShadows::Stay &b) { return a.key < b.key; });
+        s.stay = keys;
+        s.rested = s.late = 0;
+      } else
+        q.in.insert(q.in.end(), rest.begin(), rest.end());
+      int rect[4], all[4] = {0, 0, S.side, S.side};
+      const size_t moved = lampStir(q, cu, S.side, rect);
+      if (!store && moved == s.moved) continue;
+      if (store) {
+        anew |= !q.fresh;
         s.seen = sum;
         glBindFramebuffer(GL_FRAMEBUFFER, S.keepFb[q.layer]);
         glClear(GL_DEPTH_BUFFER_BIT);
-        cast(q.M, true, nullptr, .02f);
+        lampCast(q, cu, true, false, held);
+      } else {  // only what moved then or moves now
+        const bool was = s.rect[2] > s.rect[0], is = rect[2] > rect[0];
+        for (int k = 0; k < 4; k++) all[k] = !is ? s.rect[k] : !was ? rect[k] : k < 2 ? std::min(rect[k], s.rect[k]) : std::max(rect[k], s.rect[k]);
       }
+      s.moved = moved;
+      memcpy(s.rect, rect, sizeof rect);
       glBindFramebuffer(GL_READ_FRAMEBUFFER, S.keepFb[q.layer]);
       glBindFramebuffer(GL_DRAW_FRAMEBUFFER, S.fb[q.layer]);
-      glBlitFramebuffer(0, 0, S.side, S.side, 0, 0, S.side, S.side, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+      if (all[2] > all[0]) glBlitFramebuffer(all[0], all[1], all[2], all[3], all[0], all[1], all[2], all[3], GL_DEPTH_BUFFER_BIT, GL_NEAREST);
       glBindFramebuffer(GL_FRAMEBUFFER, S.fb[q.layer]);
-      cast(q.M, false, &q.in, 0);
+      if (rect[2] > rect[0]) lampCast(q, cu, false, true, q.in);
     }
     glDisable(GL_POLYGON_OFFSET_FILL);
     tex(TU_LAMPSH, GL_TEXTURE_2D_ARRAY, S.tex);
@@ -5725,28 +6984,34 @@ struct Renderer {
   bool dozing = false;  // dozing: only a few pictures a second are made and the chip runs at its slowest, which says nothing about what it can do
   bool timing = false;
   std::chrono::steady_clock::time_point began;
+  float news = 0;       // milliseconds that pace() has not seen yet
+  bool listened = false;
+  // Reads what the graphics needed some pictures ago. A driver that works on a thread of its own has to catch up before it can answer, so the window asks between
+  // two pictures, when it has nothing left to do.
+  void listen() {
+    listened = true;
+    if (!tqOn[tqAt]) return;
+    GLint ok = 0;
+    glGetQueryObjectiv(tq[tqAt], GL_QUERY_RESULT_AVAILABLE, &ok);
+    if (!ok) return;  // a busy GPU must never stall the CPU for a measurement
+    GLuint64 ns = 0;
+    glGetQueryObjectui64v(tq[tqAt], GL_QUERY_RESULT, &ns);
+    news = std::min(ns * 1e-6f, 400.f);
+    if (news > .05f) gpuMs = gpuMs == 0 ? news : lerp(gpuMs, news, .1f);
+    tqOn[tqAt] = false;
+  }
   void clockStart() {
     const auto t = std::chrono::steady_clock::now();
     const float gap = std::chrono::duration<float, std::milli>(t - began).count();
     began = t;
     timing = false;
     if (!tq[0]) glGenQueries(4, tq);
-    if (tqOn[tqAt]) {
-      GLint ok = 0;
-      glGetQueryObjectiv(tq[tqAt], GL_QUERY_RESULT_AVAILABLE, &ok);
-      if (!ok) {  // a busy GPU must never stall the CPU for a measurement
-        pace(gap, 0);
-        return;
-      }
-      GLuint64 ns = 0;
-      glGetQueryObjectui64v(tq[tqAt], GL_QUERY_RESULT, &ns);
-      float ms = std::min(ns * 1e-6f, 400.f);
-      if (ms > .05f) gpuMs = gpuMs == 0 ? ms : lerp(gpuMs, ms, .1f);
-      tqOn[tqAt] = false;
-      pace(gap, ms);
-    } else {
-      pace(gap, 0);
-    }
+    if (!listened) listen();
+    listened = false;
+    const bool full = tqOn[tqAt];
+    pace(gap, news);
+    news = 0;
+    if (full) return;
     glBeginQuery(GL_TIME_ELAPSED, tq[tqAt]);
     timing = true;
   }
@@ -5761,9 +7026,11 @@ struct Renderer {
   enum Quality { ADAPTIVE, NATIVE, PERFORMANCE };
   int quality = ADAPTIVE, applied = -1;
   bool software = false;
+  bool sorts = false;  // Apple's own chips leave out hidden pixels by themselves
   void capabilities() {
     const char *gpu = (const char *)glGetString(GL_RENDERER);
     software = gpu && (strstr(gpu, "llvmpipe") || strstr(gpu, "softpipe") || strstr(gpu, "Software Rasterizer") || strstr(gpu, "SWR"));
+    sorts = gpu && strstr(gpu, "Apple");
     if (software && quality != NATIVE) SM = 1024;
     fprintf(stderr, "OpenGL %s on %s%s\n", glGetString(GL_VERSION), gpu ? gpu : "unknown renderer", software ? " (software)" : "");
   }
@@ -5779,6 +7046,10 @@ struct Renderer {
       rung = 0;
       patience = 2000;
       sinceUp = 1e9f;
+      thrift = 0;
+      strain = ease = 0;
+      wary = 4000;
+      poor = false;
       lite = quality == PERFORMANCE || (software && quality != NATIVE);
     }
     const float pixels = software ? 960 * 540 : quality == PERFORMANCE ? 1280 * 720 : 2560 * 1440;
@@ -5802,6 +7073,29 @@ struct Renderer {
     for (bool &q : tqOn) q = false;  // what is still on its way was measured at the old size
   }
   static float share(int r) { return .4f + .6f * rungAt(r) * rungAt(r); }  // of the full cost: shadows and the like do not care about the size
+  // A smaller picture is of no use when it is the processor that is late: it gets less to do instead. thrift 1: people and cars that are not close are drawn as
+  // coarsely as those farther away, 2: also without what lite leaves out. After a while with room to spare the full picture is tried again, each time later.
+  int thrift = 0;
+  bool poor = false;  // lite for the sake of the graphics
+  float mine = 0, strain = 0, ease = 0, eased = 1e9f, wary = 4000;
+  float coarse() const { return thrift || quality == PERFORMANCE ? 1.6f : 1.f; }
+  bool relieve(float gap) {
+    mine += (std::min(own, 100.f) - mine) * .1f;
+    eased += gap;
+    strain = lag > beat * .3f && mine > beat * .92f ? strain + gap : std::max(0.f, strain - gap * .5f);
+    if (strain > 1500 && thrift < 2) {
+      if (eased < 10000) wary = std::min(wary * 2, 120000.f);
+      thrift++;
+      strain = ease = 0;
+    } else if (thrift && (ease = mine < beat * .62f ? ease + gap : 0) > wary) {
+      thrift--;
+      ease = eased = 0;
+    } else
+      return false;
+    lite = poor || thrift > 1;
+    measureAnew();
+    return true;
+  }
   // gap: since the last picture. ms: what the graphics needed for one a little while ago, 0 when there is no news.
   void pace(float gap, float ms) {
     if (dozing || quality != ADAPTIVE || software) {
@@ -5816,7 +7110,8 @@ struct Renderer {
     if (ms > .05f) recent[samples++ % 3] = ms;
     const float cost = std::max(std::min(recent[0], recent[1]), std::min(std::max(recent[0], recent[1]), recent[2]));  // the middle one: a hiccup counts for nothing
     if (samples < 3) return;
-    if (cost > budget && lag > beat * .3f && (cost > std::max(every, gap) * .85f || (cost > beat * .97f && own < beat * .8f))) {
+    if (relieve(gap)) return;
+    if (cost > budget && lag > beat * .3f && (cost > std::max(every, gap) * .85f || (cost > beat * .97f && own < beat * (thrift > 1 ? .95f : .8f)))) {
       calm = 0;
       if (rung < RUNGS - 1) {
         int r = rung + 1;
@@ -5825,22 +7120,23 @@ struct Renderer {
         rung = r;
         measureAnew();
       } else if (!lite && cost > budget * 1.15f && (stuck += gap) > 1000) {
-        lite = true;
+        lite = poor = true;
         measureAnew();
       }
       return;
     }
     stuck = 0;
     calm += gap;
-    if (rung == 0 && !lite) {
+    if (rung == 0 && !poor) {
       if (sinceUp > 20000) patience = 2000;
       return;
     }
-    const float next = lite ? cost * 1.5f : cost * share(rung - 1) / share(rung);
+    const float next = poor ? cost * 1.5f : cost * share(rung - 1) / share(rung);
     if (calm < (next < budget * .9f ? 1000 : patience)) return;
-    if (lite)
-      lite = false;
-    else
+    if (poor) {
+      poor = false;
+      lite = thrift > 1;
+    } else
       rung--;
     sinceUp = 0;
     measureAnew();
@@ -5877,64 +7173,84 @@ struct Renderer {
     airLights(v.eye, fwd);
     gridLights(v.eye);
     lights.clear();
+    iv.clear();
     sortInsts();
     if (!multi) recall(fresh);
     // which shadow maps need work: the sun moves in steps of a thirtieth of a degree, the big maps take turns
-    static const float R[CASC] = {12, 48, 175, 760}, SNAP[CASC] = {0, 8, 24, 110};
+    static const float R[CASC] = {12.5f, 48, 175, 760}, SNAP[CASC] = {0, 8, 24, 110};
     static const int WAIT[CASC] = {0, 0, 14, 45};
+    static const int LATE[CASC] = {0, 3, 30, 60};
     vec3 ls = norm(vec3{sun.x, std::max(sun.y, .055f), sun.z});
     if (len(ls - shSun) > .0005f) shSun = ls;
     const bool lit = sunCol.y > .002f;
-    bool redo[CASC] = {true, false, false, false};
-    int budget = 1;
+    bool redo[CASC] = {};
+    int budget = 1;  // one of them in a picture, as long as the others can wait
     for (int c = 0; c < CASC; c++) {
       Casc &k = cs[c];
       float g = SNAP[c];
-      vec3 a = c == 0 ? focus : v.eye + flat(fwd) * (c == 1 ? 16.f : c == 2 ? 40.f : 0.f);
+      vec3 a = v.eye + flat(fwd) * (c == 1 ? 16.f : c == 2 ? 40.f : 0.f);
       if (c) a = {floorf(a.x / g + .5f) * g, c == 1 ? floorf(a.y / 6) * 6 : 0.f, floorf(a.z / g + .5f) * g};
       k.age++;
+      if (lit && k.ver != statVer && k.ver != -1 && standsOn(k.M) == k.still) k.ver = statVer;  // something has changed, but somewhere else
       bool moved = len(a - k.at) > .01f, far = len(a - k.at) > R[c] * .4f;
       if (c) {
-        redo[c] = lit && (far || ((moved || k.ver != statVer || len(k.sun - shSun) > 1e-6f) && k.age > WAIT[c]));
-        if (c >= 2 && redo[c] && !far && budget-- <= 0) redo[c] = false;
+        redo[c] = lit && (far || ((moved || k.ver != statVer || (c < 3 && k.rest != restVer) || len(k.sun - shSun) > 1e-6f) && k.age > WAIT[c]));
+        if (redo[c] && !far && budget <= 0 && k.late++ < LATE[c]) redo[c] = false;
+      } else {
+        const vec3 o = xform(k.M, focus), go = focus - focusWas;
+        redo[c] = lit && (std::max(fabsf(o.x), fabsf(o.y)) > LOOSE || k.ver != statVer || k.rest != restVer || len(k.sun - shSun) > 1e-6f);
+        a = focus + go * std::min(R[0] * LOOSE * .85f / std::max(len(go), 1e-3f), 12.f);  // ahead of a player who runs or drives, so that it lasts longer
+        focusWas = focus;
       }
       if (redo[c]) {
         k.at = a;
         k.sun = shSun;
         k.ver = statVer;
-        k.age = 0;
+        k.rest = restVer;
+        k.age = k.late = 0;
         k.M = sunView(a, shSun, R[c]);
+        k.still = standsOn(k.M);
+        budget--;
       }
       fr.sh[c] = k.M;
     }
+    const vec3 mid0 = lit ? xform(cs[0].M, focus) : vec3{0, 0, 0};  // where the player stands on cascade 0: that is the middle of the part that is asked
     const bool raining = gEnv.rain > .02f || gEnv.wet > .02f;
     vec3 ra{floorf(v.eye.x / 10) * 10, 0, floorf(v.eye.z / 10) * 10};
     fr.rainM = mOrtho(-45, 45, -45, 45, 1, 460) * mLook(ra + vec3{0, 420, 0}, ra, {0, 0, -1});
-    fr.rainP = {fr.envA.x * smooth(.2f, .45f, v.vhs) * .9f, 0, 0, 0};
+    fr.rainP = {fr.envA.x * smooth(.2f, .45f, v.vhs) * .9f, 0, mid0.x * .5f, mid0.y * .5f};
     const float plane = mirrorPlane(v.eye, fwd);
-    int rc[4];
-    const bool mirror = !lite && !indoor && mirrorRect(VP, v.eye, rc);
     mat4 M;
     M.m[5] = -1;
     M.m[13] = 2 * plane;
     mat4 RVP = P * Vm * M;
     vec3 rcam{v.eye.x, 2 * plane - v.eye.y, v.eye.z};
-    const float px = 2 * tanf(v.fov * .5f) / H * (lite ? 2.8f : 1.6f), crude = lite ? 6.f : 3.f;
+    const float px = fineness(v), crude = lite ? 6.f : 3.f;
     auto TX = [this, crude](int c) { return R[c] / SM * crude; };
     const Cull view(still_, true);
     if (wallsStarted) {
       wallsStarted = false;
-      std::unique_lock<std::mutex> l(walls.guard);
-      walls.changed.wait(l, [&] { return !walls.pending; });
+      gTeam.wait(walls.left);
+      ahead.good = walls.px == px;
     } else {
-      hang(view, still_, v.eye);
+      ahead.good = false;
+      choose(view, still_, v.eye);
+      hang(0, 1);
     }
-    std::vector<Batch> inMain = pick(view, v.eye, px, 0, 1e9f, &veil, 0), inMirror, inSh[3], inThin[3];
+    int rc[4];
+    static std::vector<Patch> patches;
+    static std::vector<Cull> slits;
+    const bool mirror = !lite && !indoor && mirrorRect(VP, v.eye, plane, rc, &veil, &patches);
+    slits.clear();
+    if (mirror && patches.size() > 1)
+      for (auto &q : patches) slits.emplace_back(within(RVP, q.r), true);
+    Cull inPuddles(mirror ? within(RVP, rc) : RVP, true);
+    if (!slits.empty()) inPuddles.some = &slits;
+    std::vector<Batch> inMain = pick(view, v.eye, px, 0, 1e9f, &veil, 0), inMirror, inSh[3], inRest[3], inThin[3];
     bool any = false;
     for (auto &q : insts) any |= q.thin > 0;
     if (any)
       for (int k = 0; k < 3; k++) inThin[k] = pick(view, v.eye, px, 0, 1e9f, nullptr, k + 1);
-    wasN = 0;
     if (!multi) {  // only the main view asks where things were
       wv.resize(iv.size());
       for (size_t i = 0; i < iv.size(); i++) {
@@ -5942,21 +7258,49 @@ struct Renderer {
         for (int r = 0; r < 3; r++)
           for (int k = 0; k < 4; k++) wv[i].m[r * 4 + k] = x[k * 4 + r];
       }
-      if (!wvb) glGenBuffers(1, &wvb);
-      glBindBuffer(GL_ARRAY_BUFFER, wvb);
-      if (!wv.empty()) glBufferData(GL_ARRAY_BUFFER, wv.size() * sizeof(WasV), wv.data(), GL_STREAM_DRAW);
-      wasN = (int)wv.size();
     }
     const float rpx = px * 5;  // the mirrored scene is half as large and never quite still
-    if (mirror) inMirror = pick(Cull(RVP, true), rcam, rpx, 0, 130);
+    if (mirror) inMirror = pick(inPuddles, rcam, rpx, 0, 130);
     const bool skipFar = lit && !redo[2] && (farTurn = !farTurn);
+    Print fresh_[3];  // what will be drawn into the maps of the sun this time
+    Shade shades[3];
     if (lit)
-      for (int c = 0; c < (skipFar ? 2 : 3); c++) inSh[c] = pick(Cull(fr.sh[c], false), v.eye, c ? .004f : 0.f, TX(c));
+      for (int c = 0; c < (skipFar ? 2 : 3); c++) {
+        Shade &sh = shades[c] = {&view, mirror ? &inPuddles : nullptr, cs[c].sun, c == 2 ? &fr.sh[1] : nullptr, &fr.sh[c], &fresh_[c]};  // the second map holds all: the beams in the air start with that one
+        inSh[c] = pick(Cull(fr.sh[c], false), v.eye, c ? .004f : 0.f, TX(c), 1e9f, nullptr, -1, SUN0 << c, &sh);
+      }
+    if (standing && (redo[0] || redo[1] || redo[2])) {
+      auto swap = [&] {  // the queue of what moves makes room for that of what stands, and comes back
+        static std::vector<Inst> q;
+        static std::vector<vec4> s;
+        static std::vector<float> b[4];
+        static std::vector<uint8_t> e;
+        insts.swap(q), sph.swap(s), ballX.swap(b[0]), ballY.swap(b[1]), ballZ.swap(b[2]), ballR.swap(b[3]), seen_.swap(e);
+      };
+      swap();
+      insts.clear();
+      std::vector<Cull> maps;
+      for (int c = 0; c < 3; c++)
+        if (redo[c]) maps.emplace_back(fr.sh[c], false);
+      standing(v.eye, maps.data(), (int)maps.size());
+      sortInsts();
+      for (int c = 0; c < 3; c++)
+        if (redo[c]) inRest[c] = pick(Cull(fr.sh[c], false), v.eye, c ? .004f : 0.f, TX(c), 1e9f, nullptr, -1, SUN0 << c);
+      swap();
+    }
     lampPlan(v.eye);
     probePlan(v.eye);
-    settle(fresh);
     glBindBuffer(GL_ARRAY_BUFFER, ivb);
     if (!iv.empty()) glBufferData(GL_ARRAY_BUFFER, iv.size() * sizeof(InstV), iv.data(), GL_STREAM_DRAW);
+    if (!multi && !iv.empty()) {  // a row for every instance, though only those of the main view are read
+      if (!wvb) glGenBuffers(1, &wvb);
+      glBindBuffer(GL_ARRAY_BUFFER, wvb);
+      glBufferData(GL_ARRAY_BUFFER, iv.size() * sizeof(WasV), nullptr, GL_STREAM_DRAW);
+      if (!wv.empty()) glBufferSubData(GL_ARRAY_BUFFER, 0, wv.size() * sizeof(WasV), wv.data());
+    }
+    orders.clear();
+    laid.clear();
+    sent = 0;
     tex(TU_DEF, GL_TEXTURE_2D, defTex);
     if (defN) glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, LN + 1, defN, GL_RGBA, GL_FLOAT, defs.data());
     defN = 0;
@@ -5986,31 +7330,32 @@ struct Renderer {
     glEnable(GL_DEPTH_CLAMP);
     glViewport(0, 0, SM, SM);
     tex(TU_SHADOW, GL_TEXTURE_2D_ARRAY, 0);
-    if (lit)
-      for (int c = 0; c < CASC; c++) {
-        const mat4 &M_ = fr.sh[c];
-        if (c == 0 || c == 3) {
-          if (!redo[c]) continue;
-          glBindFramebuffer(GL_FRAMEBUFFER, smFb[c]);
-          glClear(GL_DEPTH_BUFFER_BIT);
-          cast(M_, true, c ? nullptr : &inSh[0], TX(c));
-          continue;
-        }
-        if (redo[c]) {
-          glBindFramebuffer(GL_FRAMEBUFFER, keepFb[c - 1]);
-          glClear(GL_DEPTH_BUFFER_BIT);
-          cast(M_, true, nullptr, TX(c));
-        }
-        if (c == 2 && skipFar) continue;  // what moves more than fifty metres away may do so every other picture
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, keepFb[c - 1]);
-        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, smFb[c]);
-        glBlitFramebuffer(0, 0, SM, SM, 0, 0, SM, SM, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
-        glBindFramebuffer(GL_FRAMEBUFFER, smFb[c]);
-        cast(M_, false, &inSh[c], 0);
+    for (int c = 0; c < CASC; c++)
+      if (redo[c]) {
+        glBindFramebuffer(GL_FRAMEBUFFER, c < 3 ? keepFb[c] : smFb[c]);
+        glClear(GL_DEPTH_BUFFER_BIT);
+        if (!c) findLeaves(fr.sh[c]);
+        cast(fr.sh[c], Cast(c ? SOLID | LEAVES : SOLID), c < 3 ? &inRest[c] : nullptr, TX(c));
       }
-    if (raining && (len(ra - roofAt) > .1f || roofVer != statVer)) {
+    settle(fresh);  // as late as possible: the helpers may still be at it
+    if (lit)
+      for (int c = 0; c < (skipFar ? 2 : 3); c++) {  // what moves more than fifty metres away may do so every other picture
+        const mat4 &M_ = fr.sh[c];
+        glBindFramebuffer(GL_FRAMEBUFFER, smFb[c]);
+        again(c, printed[c], redo[c]);
+        if (!c) fresh_[c].add(leaves.print);
+        cast(M_, MOVING, &inSh[c], 0, &shades[c]);
+        printed[c] = fresh_[c];
+      }
+    size_t roofs = 1;  // another number when what stands under this patch of sky changes
+    if (raining) {
+      const Cull patch(fr.rainM, false);
+      for (const GpuMesh *m : statics)
+        if (m->n && !patch.out(m->c, m->h)) roofs = roofs * 31 + m->made;
+    }
+    if (raining && (len(ra - roofAt) > .1f || roofVer != roofs)) {
       roofAt = ra;
-      roofVer = statVer;
+      roofVer = roofs;
       glBindFramebuffer(GL_FRAMEBUFFER, roofFb);
       glViewport(0, 0, 512, 512);
       glClear(GL_DEPTH_BUFFER_BIT);
@@ -6023,6 +7368,7 @@ struct Renderer {
     lampDraw();
     probeDraw();
 
+    gTeam.wait(partsLeft);
     if (!parts.empty()) {
       glBindBuffer(GL_ARRAY_BUFFER, partVb);
       glBufferData(GL_ARRAY_BUFFER, parts.size() * sizeof(PartV), parts.data(), GL_STREAM_DRAW);
@@ -6051,16 +7397,11 @@ struct Renderer {
     };
     auto opaque = [&](Prog *pr, const mat4 &vp, vec3 cam, float w, float h, const std::vector<Batch> &b) {
       static const int fam[] = {FM_BASE, FM_WALL, FM_RICH, FM_DEEP, FM_GROUND, FM_CUT};
-      const int rounds = indoor && !b.empty() ? 2 : 1;  // below ground his gun, his arms and the dead come first: they hide much of the tiles, which cost the most
-      for (int i = 0; i < 6 * rounds; i++) {
-        const int f = fam[i % 6];
+      for (int f : fam) {
         if (f == FM_CUT) {
           glEnable(GL_BLEND);
           glBlendFuncSeparate(GL_ONE, GL_ZERO, GL_ZERO, GL_ZERO);
           if (pr == scene && multi) glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
-        } else if (i == 6) {
-          glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
-          glDisable(GL_BLEND);
         }
         Prog &p = pr[f];
         common(p, cam, w, h);
@@ -6070,20 +7411,20 @@ struct Renderer {
         if (pr == scene) motion(p);
         if (pr == scene && f == FM_BASE) reflection.bind(p);
         solidSides(f, pr == low);
-        if (i >= 6 * (rounds - 1)) play(f);
-        if (i < 6) play(b, f);
+        play(f);
+        play(b, f);
       }
       glDisable(GL_CULL_FACE);
       glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
       glDisable(GL_BLEND);
     };
     static std::vector<const GpuMesh *> all;
-    all = statics;
+    solids(all);
     all.push_back(&dyn);
-    for (auto &q : fades)
-      if (!q.rest) all.erase(std::find(all.begin(), all.end(), q.m));
     vec3 carEye;
-    if (!lite && !statics.empty() && carInView(v.eye, fwd, carEye) && reflection.start(carEye)) {
+    const bool shiny = !lite && !statics.empty() && carInView(v.eye, fwd, carEye);
+    if (shiny && reflection.rests(carEye, glow)) {
+    } else if (shiny && reflection.start(carEye)) {
       const mat4 cv = reflection.view();
       see(Cull(cv, true), statics, carEye, .019f, .22f, 240);
       const float size = (float)CarReflection::side;
@@ -6107,9 +7448,16 @@ struct Renderer {
       glEnable(GL_SCISSOR_TEST);
       glScissor(rc[0], rc[1], rc[2], rc[3]);
       glClearColor(0, 0, 0, 0);
+      glClearDepth(0);  // nothing is as near as that: only where there is water may anything be drawn
       glClear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
+      glClearDepth(1);
+      for (auto &q : patches) {
+        glScissor(q.r[0], q.r[1], q.r[2], q.r[3]);
+        glClear(GL_DEPTH_BUFFER_BIT);
+      }
+      glScissor(rc[0], rc[1], rc[2], rc[3]);
       glEnable(GL_CLIP_DISTANCE0);
-      see(Cull(RVP, true), all, rcam, rpx, 0, 260);
+      see(inPuddles, all, rcam, rpx, 0, 260);
       float w = (float)refl.w, h = (float)refl.h;
       opaque(low, RVP, rcam, w, h, inMirror);
       glDisable(GL_CLIP_DISTANCE0);
@@ -6177,9 +7525,8 @@ struct Renderer {
       glDisable(GL_STENCIL_TEST);
     };
     glEnable(GL_MULTISAMPLE);
-    sorted_ = indoor;
-    see(view, all, v.eye, px, 0, 1e9f, &veil);
-    sorted_ = false;
+    seeMain(view, all, v.eye, px, false);
+    if (!sorts) lay(VP, v.eye, multi ? 0.f : turn64 + 1, inMain);
     opaque(scene, VP, v.eye, fw, fh, inMain);
     for (auto &q : fades)
       partly((int)(q.k * 4 + .5f) * 2, q.rest, [&] {
@@ -6216,7 +7563,7 @@ struct Renderer {
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA);
     glDepthMask(GL_FALSE);
-    see(view, glassy, v.eye, px, 0, 1e9f, &veil);
+    seeMain(view, glassy, v.eye, px, true);
     common(scene[FM_PANE], v.eye, fw, fh);
     scene[FM_PANE].m("uVP", VP);
     motion(scene[FM_PANE]);
@@ -6268,7 +7615,7 @@ struct Renderer {
     glDisable(GL_DEPTH_TEST);
     glBindVertexArray(emptyVao);
     tex(TU_DEF, GL_TEXTURE_2D, gb.sheet);
-    tex(TU_A, GL_TEXTURE_2D, hdr.tex);  // last, because the smaller copies for blurred reflections are made of what is bound
+    tex(TU_A, GL_TEXTURE_2D, hdr.tex);
     const bool river = !indoor && (v.eye.x < -150 || v.eye.x > 1500 || v.eye.y > 25);
     const float th = tanf(v.fov * .5f);
     const vec3 rt = norm(cross(fwd, upv)), rgt = rt * (th * W / H), top = cross(rt, fwd) * th, ahead = fwd - rgt * (jit.x * 2) - top * (jit.y * 2);
@@ -6282,12 +7629,20 @@ struct Renderer {
     // dark gloss close to a wall look pale.
     const bool shine = raining || indoor || (!lite && (river || fr.envA.x > .05f));
     if (shine) {
-      glActiveTexture(GL_TEXTURE0 + TU_A);
+      full(halfT);
+      halve.use();
+      tri();
+      tex(TU_E, GL_TEXTURE_2D, halfT.tex);
       glGenerateMipmap(GL_TEXTURE_2D);
       full(ssrT);
       common(ssr, v.eye, (float)ssrT.w, (float)ssrT.h);
       ssr.m("uVP", VP);
       rays(ssr);
+      tri();
+      full(ssrB);
+      common(mellow, v.eye, (float)ssrB.w, (float)ssrB.h);
+      mellow.f("uFrame", turn64);
+      tex(TU_D, GL_TEXTURE_2D, ssrT.tex);
       tri();
     }
     const float shaft = !lite && !indoor && sunCol.y > .25f ? .00045f : 0.f;
@@ -6318,29 +7673,15 @@ struct Renderer {
     full(compT);
     common(comp, v.eye, fw, fh);
     tex(TU_A, GL_TEXTURE_2D, hdr.tex);
-    tex(TU_D, GL_TEXTURE_2D, ssrT.tex);
+    tex(TU_D, GL_TEXTURE_2D, ssrB.tex);
     tex(TU_E, GL_TEXTURE_2D, aoB.tex);
     tex(TU_REFL, GL_TEXTURE_2D, airT.tex);
-    comp.v3("uOn", {shine ? 1.f : 0.f, hazy ? 1.f : 0.f, 0});
+    comp.v3("uOn", {shine ? 1.f : 0.f, hazy ? 1.f : 0.f, multi ? 0.f : 1.f});
     comp.f("uFrame", turn64);
     tri();
     tex(TU_A, GL_TEXTURE_2D, compT.tex);
-    {
-      const float dt = clampf(passed, 0, .1f);
-      full(eyeT);
-      common(meter, v.eye, 1, 1);
-      meter.f("uRate", jump ? 1.f : 1 - expf(-1.4f * dt));
-      meter.v2("uLim", indoor ? -.85f : -.55f, indoor ? .05f : .55f + .15f * fr.envA.x);  // below ground the dark stays dark
-      if (jump)
-        glDisable(GL_BLEND);
-      else
-        glEnable(GL_BLEND);
-      glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-      tri();
-      glDisable(GL_BLEND);
-      tex(TU_METER, GL_TEXTURE_2D, eyeT.tex);
-    }
     GLuint shown = compT.tex;
+    float shut = 0;  // how long the shutter is open, for the last pass to blur what moves
     if (!multi) {
       // From this picture's screen to the last one's, by way of the eye, so that no large coordinate takes part.
       mat4 turnNow = cam.Vm, turnWas = fresh ? cam.Vm : was.Vm, back;
@@ -6354,6 +7695,7 @@ struct Renderer {
         p.m("uRe", re);
         p.v3("uJit", {jit.x, jit.y, 1});
         p.v2("uLin", P.m[10], P.m[14]);
+        p.f("uShut", shut);
         p.f("uHand", indoor ? 1.f : 0.f);
         p.f("uFrame", turn64);
         p.v2("uOut", (float)now.w, (float)now.h);
@@ -6374,16 +7716,30 @@ struct Renderer {
         reach.use();
         tex(TU_A, GL_TEXTURE_2D, tileT.tex);
         tri();
-        full(blurT);
-        moved(smear, blurT);
-        smear.f("uShut", std::min(.7f, .35f / 60 / passed));  // the shutter stays open for a third of a sixtieth of a second at any rate
         tex(TU_A, GL_TEXTURE_2D, now.tex);
-        tex(TU_E, GL_TEXTURE_2D, reachT.tex);
-        tri();
-        shown = blurT.tex;
-        tex(TU_E, GL_TEXTURE_2D, aoB.tex);
+        tex(TU_REFL, GL_TEXTURE_2D, reachT.tex);
+        shut = std::min(.7f, .35f / 60 / passed);  // the shutter stays open for a third of a sixtieth of a second at any rate
+        if (v.dof > .01f || v.vhs > .01f || outW > now.w || outH > now.h) {  // the last pass has other things to do with it, or more pixels than there are
+          full(blurT);
+          moved(smear, blurT);
+          tri();
+          shown = blurT.tex;
+          shut = 0;
+        }
       }
+      moved(post, now);
     }
+    full(eyeT);
+    common(meter, v.eye, 1, 1);
+    tex(TU_A, GL_TEXTURE_2D, compT.tex);
+    meter.f("uSqz", multi ? 0.f : 1.f);
+    meter.f("uRate", jump ? 1.f : 1 - expf(-1.4f * clampf(passed, 0, .1f)));
+    meter.v2("uLim", indoor ? -.85f : -.55f, indoor ? .05f : .55f + .15f * fr.envA.x);  // below ground the dark stays dark
+    if (!jump) glEnable(GL_BLEND);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+    tri();
+    glDisable(GL_BLEND);
+    tex(TU_METER, GL_TEXTURE_2D, eyeT.tex);
     was = cam;
     fovWas = v.fov;
     shotWas = v.shot;
@@ -6392,7 +7748,7 @@ struct Renderer {
     lastT = gTime;
     down.use();
     down.v2("uRes", 1, 1);
-    for (int i = 0; i < BL; i++) {
+    for (int i = 0; i < BL && film; i++) {
       full(bloom[i]);
       tex(TU_A, GL_TEXTURE_2D, i ? bloom[i - 1].tex : shown);
       down.f("uFirst", i ? 0 : 1);
@@ -6401,10 +7757,12 @@ struct Renderer {
     up.use();
     glEnable(GL_BLEND);
     glBlendFunc(GL_ONE, GL_ONE);
-    for (int i = BL - 1; i > 0; i--) {
-      full(bloom[i - 1]);
-      tex(TU_A, GL_TEXTURE_2D, bloom[i].tex);
-      up.f("uK", .9f);
+    if (film) {
+      full(bloom[0]);
+      tex(TU_A, GL_TEXTURE_2D, bloom[1].tex);
+      tex(TU_D, GL_TEXTURE_2D, bloom[2].tex);
+      tex(TU_DEF, GL_TEXTURE_2D, bloom[3].tex);
+      tex(TU_WEAR, GL_TEXTURE_2D, bloom[4].tex);
       tri();
     }
     glDisable(GL_BLEND);
@@ -6412,6 +7770,7 @@ struct Renderer {
     glViewport(0, 0, outW, outH);
     glBindVertexArray(emptyVao);
     common(post, v.eye, (float)outW, (float)outH);
+    post.f("uShut", shut);
     tex(TU_A, GL_TEXTURE_2D, shown);
     tex(TU_D, GL_TEXTURE_2D, bloom[0].tex);
     post.v3("uSunS", ss);
@@ -6432,7 +7791,7 @@ struct Renderer {
     clockStop();
   }
   vec3 roofAt{1e9f, 0, 0};
-  int roofVer = -1;
+  size_t roofVer = 0;
   Camera was;  // of the last picture
   float fovWas = 1;
   int shotWas = 0;
@@ -8513,6 +9872,7 @@ struct LotCar {
   inline static GpuMesh distant[2];
   static void init();
   void draw(vec3 eye, float zoom) const;
+  void cast() const;  // its shadow
 };
 struct Kit {
   Mesh mesh, glass;
@@ -32504,6 +33864,20 @@ struct Tile {
   std::vector<Slab> slabs;
   std::vector<Light> lightsN;
   std::vector<Emitter> emitN;
+  // Megabytes go to the GPU a portion a picture. coming: its solids are in the world, its near look is still on the way, so the far one stays. The other three are the
+  // look after a blow, sent ahead of the moment at which it is shown. sent: bytes of mesh, glass and far; laid: how many of its slabs are there.
+  bool coming = false;
+  GpuMesh meshN, glassN, farN;
+  size_t sent[3] = {}, laid = 0;
+  bool there[3] = {};
+  // Rays, lamps and people already know of the blow, and the workers may go on with the next one. What will be seen of it is here until the last of it has gone out.
+  bool showing = false, showNear = false;
+  float struck = -9;  // when that blow fell, for the replay
+  Cooked showM, showG, showF;
+  void unsent() {
+    for (int k = 0; k < 3; k++) sent[k] = 0, there[k] = false;
+    laid = 0;
+  }
   float dist(vec3 p) const {
     float dx = std::max({x0 - p.x, 0.f, p.x - x1}), dz = std::max({z0 - p.z, 0.f, p.z - z1});
     return sqrtf(dx * dx + dz * dz);
@@ -32579,6 +33953,7 @@ struct World {
   GpuMesh propMesh[PR_COUNT], propGlass[PR_COUNT], felled[3], pit[3];  // a tree that lies down leaves its square of earth behind
   Kit proto[PR_COUNT];
   int live = 0;  // version changes whenever the loaded set does
+  int looks = 0;  // and this one whenever what is drawn of it does
 
   // ---- queries. Indices into sol, rails and props stay valid while their tile is loaded ----
   static int cx(float x) { return std::max(0, std::min(GX - 1, (int)floorf((x + 2060) / GC))); }
@@ -32901,7 +34276,7 @@ struct World {
     t.cf = cook(k.mesh, 128);
     t.redo = 2;
   }
-  void commit(Tile &t) {
+  void commit(Tile &t, bool whole = true) {  // whole: with its near look, else that follows by and by
     Kit &k = *t.kit;
     t.nsol = (int)k.sol.size();
     t.sol0 = sSol.take(t.nsol);
@@ -32943,14 +34318,14 @@ struct World {
     t.emit = k.emit;
     t.lights = k.lights;
     std::vector<Kit::Part> parts = std::move(k.parts);
-    if (len(vec3{k.fountain.x, 0, k.fountain.z}) > 0) {
-    }
-    t.mesh.commit(t.cm);
-    t.glass.commit(t.cg);
-    t.cm = Cooked();
-    t.cg = Cooked();
-    delete t.kit;
+    t.unsent();
+    t.coming = true;
+    discard(std::shared_ptr<Kit>(t.kit));
     t.kit = nullptr;
+    if (whole) {
+      size_t all = SIZE_MAX;
+      arrive(t, all);
+    }
     t.skin = std::move(t.skinN);
     t.parts = std::move(parts);
     t.state = Tile::LIVE;
@@ -32966,6 +34341,87 @@ struct World {
     live++;
     relist();
     version++;
+  }
+  // Memory by the megabyte takes a while to give back, too: a worker does it.
+  std::vector<std::shared_ptr<void>> trash;
+  void discard(std::shared_ptr<void> p) {
+    if (pool.empty()) return;
+    {
+      std::lock_guard<std::mutex> l(mx);
+      trash.push_back(std::move(p));
+    }
+    cv.notify_one();
+  }
+  void discard(Cooked &m) {
+    if (!m.v.empty()) discard(std::make_shared<Cooked>(std::move(m)));
+    m = Cooked();
+  }
+  static constexpr size_t PORTION = 768 * 1024;  // so many bytes of tiles go to the GPU in one picture
+  // Sends more of a tile's near look and says whether it is complete.
+  bool arrive(Tile &t, size_t &most) {
+    if (!t.there[0]) t.there[0] = t.mesh.trickle(t.cm, t.sent[0], most);
+    if (t.there[0] && !t.there[1]) t.there[1] = t.glass.trickle(t.cg, t.sent[1], most);
+    if (!t.there[0] || !t.there[1]) return false;
+    t.coming = false;
+    discard(t.cm);
+    discard(t.cg);
+    t.unsent();
+    looks++;
+    return true;
+  }
+  void deliver(size_t most) {  // the nearest first
+    while (most) {
+      Tile *t = nullptr;
+      for (auto &q : tile)
+        if (q->coming && !q->going && (!t || q->d < t->d)) t = q.get();
+      if (!t || !arrive(*t, most)) return;
+      t->swap = gTime;
+    }
+  }
+  // The same for what a worker has made of a tile after a blow. It is shown when its moment has come.
+  bool ahead(Tile &t, const Cooked &m, const Cooked &g, const Cooked &f, bool full, size_t &most) {
+    if (!t.there[2]) t.there[2] = t.farN.trickle(f, t.sent[2], most);
+    if (!full) return t.there[2];
+    if (t.there[2] && !t.there[0]) t.there[0] = t.meshN.trickle(m, t.sent[0], most);
+    if (t.there[0] && !t.there[1]) t.there[1] = t.glassN.trickle(g, t.sent[1], most);
+    if (!t.there[1]) return false;
+    for (; t.laid < t.slabs.size() && most; t.laid++) {
+      Slab &s = t.slabs[t.laid];
+      const size_t bytes = s.m.v.size() * sizeof(GVtx) + s.m.i.size() * 4 + 16384;  // the last for the making of three names
+      s.g.commit(s.m);
+      s.m = Cooked();
+      most -= std::min(most, bytes);
+    }
+    return t.laid >= t.slabs.size();
+  }
+  void show(Tile &t, size_t &most) {
+    if (!ahead(t, t.showM, t.showG, t.showF, t.showNear, most)) return;
+    t.far.free();
+    t.far = std::move(t.farN);
+    t.farN = GpuMesh();
+    if (t.showNear) {
+      t.old.push_back({t.mesh, t.glass, t.struck});
+      t.mesh = std::move(t.meshN);
+      t.glass = std::move(t.glassN);
+      t.meshN = GpuMesh();
+      t.glassN = GpuMesh();
+    }
+    hidden(t);
+    looks++;
+  }
+  void hidden(Tile &t) {
+    t.showing = false;
+    discard(t.showF);
+    discard(t.showM);
+    discard(t.showG);
+    t.unsent();
+  }
+  void recall(Tile &t) {  // what was sent ahead is not wanted any more
+    t.meshN.free();
+    t.glassN.free();
+    t.farN.free();
+    for (Slab &s : t.slabs) s.g.free();
+    t.unsent();
   }
   void enlist(int i) {  // into the cells it reaches
     const Solid &s = sol[i];
@@ -32990,6 +34446,10 @@ struct World {
     eachCellOf(r, rcell, f);
   }
   void drop(Tile &t) {
+    if (t.showing) {  // the far look must know of the blow as well
+      size_t all = SIZE_MAX;
+      show(t, all);
+    }
     for (const Tile::Run &q : t.bits) scrap(q);
     t.bits.clear();
     t.whole.clear();
@@ -33001,7 +34461,14 @@ struct World {
       o.glass.free();
     }
     t.old.clear();
+    discard(std::make_shared<Rind>(std::move(t.skin)));
     t.skin = Rind();
+    if (t.coming) {
+      t.coming = false;
+      t.cm = t.cg = Cooked();
+      t.unsent();
+    }
+    if (t.redo == 2) recall(t);
     if (t.redo == 2 && t.redoNear) {
       t.redoNear = false;
       t.cm = t.cg = Cooked();
@@ -33030,6 +34497,7 @@ struct World {
     live--;
     relist();
     version++;
+    looks++;
   }
   void relist() {
     emit.clear();
@@ -33269,6 +34737,7 @@ struct World {
     refit(t, src);
     stale(t);
     version++;
+    looks++;
     if (made) *made = b;
     return true;
   }
@@ -33355,8 +34824,6 @@ struct World {
     f.s = std::move(t.slabs);
     t.slabs.clear();
     for (Slab &s : f.s) {
-      s.g.commit(s.m);
-      s.m = Cooked();
       s.lie += 24;
       f.lo = {std::min(f.lo.x, s.c.x), std::min(f.lo.y, s.c.y), std::min(f.lo.z, s.c.z)};
       f.hi = {std::max(f.hi.x, s.c.x), std::max(f.hi.y, s.c.y), std::max(f.hi.z, s.c.z)};
@@ -33377,6 +34844,7 @@ struct World {
     if (t.state == Tile::LIVE) refit(t, src);
     stale(t);
     version++;
+    looks++;
   }
   void restore(std::vector<Breach> all) {  // a saved game, or a new one: everything that was broken before is whole, and what the save knows of is broken
     pendingCollapses.clear();
@@ -33411,6 +34879,7 @@ struct World {
       stale(t);
     }
     version++;
+    looks++;
   }
   // Fits a hole to the wall it is made in: straight onto it, clear of the corners, and ending at a floor or an inner wall where it nearly does so anyway.
   static bool site(Breach &b, const Solid &s, vec3 p, vec3 n, vec3 front, uint32_t seed) {
@@ -33516,6 +34985,7 @@ struct World {
   // Sends hit tiles to the workers and takes their new pictures back. The old one is kept for as long as a replay may want it.
   void repaint(bool all) {
     bool any = false;
+    size_t most = PORTION;
     for (size_t i = falls.size(); i-- > 0;)
       if (!hold && gTime - falls[i].t0 > 45) freeFall(i);
     for (auto &p : tile) {
@@ -33526,9 +34996,13 @@ struct World {
         t.old.erase(t.old.begin());
       }
       const bool ready = t.redo == 2;
+      size_t rest = SIZE_MAX;
+      if (t.showing && !hold) show(t, ready || all ? rest : most);
       if (ready && (t.obsolete || (!t.doom.empty() && t.redoNear && t.slabs.empty()))) {
         // A far-only worker owns cf. A concurrent streamed load owns cm and cg.
         t.obsolete = false;
+        if (t.redoNear || !t.coming) recall(t);
+        else t.farN.free(), t.sent[2] = 0, t.there[2] = false;
         t.cf = Cooked();
         if (t.redoNear) {
           t.cm = t.cg = Cooked();
@@ -33536,31 +35010,43 @@ struct World {
           t.slabs.clear();
         }
         t.redo = 0;
-      } else if (ready && gTime >= t.due && !hold) {
-        t.far.commit(t.cf);
-        t.cf = Cooked();
-        t.farMade = t.gotFar;
-        const bool crash = !t.doom.empty() && t.redoNear && t.state == Tile::LIVE;
-        if (crash) down(t);
-        if (t.redoNear && t.state == Tile::LIVE) {
-          t.old.push_back({t.mesh, t.glass, crash ? gTime : t.since});
-          t.mesh = GpuMesh();
-          t.glass = GpuMesh();
-          t.mesh.commit(t.cm);
-          t.glass.commit(t.cg);
-          t.skin = std::move(t.skinN);
-          t.lights = t.lightsN;
-          t.emit = t.emitN;
-          relist();
-          t.made = t.gotFar;
-          t.since = gTime;
-          version++;
+      } else if (ready && !t.coming && !t.showing) {
+        // Sent before its moment comes. A house that falls does so on time: the rest then goes at once.
+        const bool full = t.redoNear && t.state == Tile::LIVE, crash = !t.doom.empty() && full, now = gTime >= t.due && !hold;
+        if (crash && !now) {  // evenly over the pictures that are left until it falls
+          size_t left = (t.cf.v.size() + t.cm.v.size() + t.cg.v.size()) * sizeof(GVtx) + (t.cf.i.size() + t.cm.i.size() + t.cg.i.size()) * 4 - t.sent[0] - t.sent[1] - t.sent[2];
+          for (const Slab &s : t.slabs) left += s.m.v.size() * sizeof(GVtx) + s.m.i.size() * 4 + 16384;
+          rest = std::max(most, left / (size_t)std::max(1.f, (t.due - gTime) * 50 - 1));
         }
-        if (t.redoNear) t.cm = t.cg = Cooked();
-        t.redo = 0;
+        ahead(t, t.cm, t.cg, t.cf, full, crash || (now && all) ? rest : most);
+        if (now) {
+          t.farMade = t.gotFar;
+          if (crash) down(t), t.since = gTime;
+          if (full) {
+            t.skin = std::move(t.skinN);
+            t.lights = t.lightsN;
+            t.emit = t.emitN;
+            relist();
+            t.made = t.gotFar;
+            t.struck = t.since;
+            t.since = gTime;
+            version++;
+          }
+          t.showing = true;
+          t.showNear = full;
+          t.showF = std::move(t.cf);
+          t.cf = Cooked();
+          if (t.redoNear) {
+            t.showM = std::move(t.cm);
+            t.showG = std::move(t.cg);
+            t.cm = t.cg = Cooked();
+          }
+          t.redo = 0;
+          show(t, most);
+        }
       }
       const int s = t.state;
-      if (t.redo == 0 && (s == Tile::LIVE || s == Tile::EMPTY) && t.rev != (s == Tile::LIVE ? std::min(t.made, t.farMade) : t.farMade)) {
+      if (t.redo == 0 && !t.coming && (s == Tile::LIVE || s == Tile::EMPTY) && t.rev != (s == Tile::LIVE ? std::min(t.made, t.farMade) : t.farMade)) {
         t.redoNear = s == Tile::LIVE;
         t.redo = 1;
         std::lock_guard<std::mutex> l(mx);
@@ -33569,7 +35055,6 @@ struct World {
       }
     }
     if (any) cv.notify_all();
-    (void)all;
   }
   // What a ray runs into between here and best metres on: the very surface that is drawn there.
   bool touch(vec3 o, vec3 d, float best, Touch &q) const {
@@ -33602,10 +35087,15 @@ struct World {
     for (;;) {
       Tile *t;
       bool again;
+      std::vector<std::shared_ptr<void>> old;
       {
         std::unique_lock<std::mutex> l(mx);
-        cv.wait(l, [&] { return stop || !jobs.empty(); });
+        cv.wait(l, [&] { return stop || !jobs.empty() || !trash.empty(); });
         if (stop) return;
+        if (jobs.empty() || trash.size() > 24) {
+          old.swap(trash);
+          continue;
+        }
         t = jobs.front().first;
         again = jobs.front().second;
         jobs.pop_front();
@@ -33751,13 +35241,14 @@ struct World {
       std::sort(ready.begin(), ready.end(), [](Tile *a, Tile *b) { return a->d < b->d; });
       for (Tile *t : ready) {
         if (!block && done && t->d > 12) break;
-        commit(*t);
+        commit(*t, block || t->d < 24);
         if (!block) t->swap = gTime;
         done++;
       }
       for (auto &t : tile)
         if (t->state != Tile::LIVE && t->kind != TK_WATER) gap |= block ? wanted(*t) : t->d < 1;
       if (!gap) {
+        deliver(block ? SIZE_MAX : PORTION);
         repaint(block);
         return;
       }
@@ -33769,8 +35260,10 @@ struct World {
     R.statics.clear();
     R.glassy.clear();
     R.fades.clear();
+    uint32_t gone = 2166136261u;
     for (auto &t : tile) {
-      if (t->state == Tile::LIVE) {
+      const bool full = t->state == Tile::LIVE && !t->coming;
+      if (full) {
         const GpuMesh *mesh = &t->mesh, *glass = &t->glass;
         for (const Tile::Old &o : t->old)
           if (gTime < o.until) {  // a replay of the time before the blow
@@ -33787,20 +35280,27 @@ struct World {
         if (glass->n) R.glassy.push_back(glass);
       } else if (t->far.n)
         R.statics.push_back(&t->far);
-      for (const LotCar &car : t->state == Tile::LIVE ? t->lotCars : t->farCars) car.draw(eye, zoom);
-      if (t->state != Tile::LIVE) continue;
+      R.show = Renderer::EYE | Renderer::LAMP;
+      for (const LotCar &car : full ? t->lotCars : t->farCars) car.draw(eye, zoom);
+      R.show = Renderer::SEEN;
+      if (!full) continue;
       if (gEnv.lamps())
         for (auto &l : t->lights)
           if (len(l.p - eye) < l.r + 160) R.light(l.p, l.c * (gEnv.night() * .5f), l.r, l.d, l.cone);
       for (int i = t->prop0; i < t->prop0 + t->nprop; i++) {
         const Prop &q = props[i];
-        if (q.broken && gTime >= q.brokenAt) continue;
+        if (q.broken && gTime >= q.brokenAt) {
+          gone = (gone ^ (uint32_t)i) * 16777619u;
+          continue;
+        }
         vec3 d = q.p - eye;
         float L = len(d);
         if (L > 210 || (PROPS[q.kind].h < 1.6f && L > 110) || (dot(d, fwd) < -30)) continue;
         mat4 X = mAt(q.p, q.yaw);
+        R.show = Renderer::EYE | Renderer::LAMP | (tree(q.kind) ? Renderer::SUN0 : 0);  // the sun's other maps have them from standing()
         if (propMesh[q.kind].n) R.inst(&propMesh[q.kind], X);
         if (propGlass[q.kind].n) R.inst(&propGlass[q.kind], X);
+        R.show = Renderer::SEEN;
         if (q.kind == PR_LAMP && gEnv.lamps() && !lampOut(q.p)) R.lamp(xform(X, {2.32f, 7.7f, 0}));
       }
     }
@@ -33813,7 +35313,33 @@ struct World {
     if (gEnv.lamps())
       for (auto &e : emit)
         if (e.kind == 6 && !lampOut(e.p)) R.lamp(e.p);
-    R.statVer = version;
+    R.statVer = looks;
+    R.restVer = (int)gone;
+  }
+  static bool tree(int kind) { return kind >= PR_TREE_A && kind <= PR_TREE_C; }
+  // The props and the parked cars again, for the sun's kept maps. Leaves close to the player stir, so cascade 0 has the trees from draw().
+  void standing(vec3 eye, const Cull *map, int maps) {
+    auto off = [&](vec3 p, float r) {
+      for (int k = 0; k < maps; k++)
+        if (!map[k].out(p, r)) return false;
+      return true;
+    };
+    for (auto &t : tile) {
+      const bool full = t->state == Tile::LIVE && !t->coming;
+      for (const LotCar &car : full ? t->lotCars : t->farCars)
+        if (!off(car.p, 6)) car.cast();
+      if (!full) continue;
+      for (int i = t->prop0; i < t->prop0 + t->nprop; i++) {
+        const Prop &q = props[i];
+        const GpuMesh &m = propMesh[q.kind];
+        if ((q.broken && gTime >= q.brokenAt) || !m.n || off(q.p, len(m.c) + len(m.h))) continue;
+        const float L = len(q.p - eye);
+        if (L > 240 || (PROPS[q.kind].h < 1.6f && L > 130)) continue;
+        R.show = tree(q.kind) ? Renderer::SUN1 | Renderer::SUN2 : Renderer::SEEN;
+        R.inst(&m, mAt(q.p, q.yaw));
+      }
+    }
+    R.show = Renderer::SEEN;
   }
 };
 static World W;
@@ -36006,6 +37532,7 @@ struct Mood {  // expression and gestures
   int callHand = -1;
 };
 static vec3 gWatch{0, -1e6f, 0}, gLens{0, -1e6f, 0};  // whom people look at when he is near, and where the picture is taken from
+static thread_local bool gUnseen = false;  // set while the dead are built ahead of time: nobody is there to be looked at
 static float gLensZoom = 1;
 // Keep full detail for anything the camera, puddles or a shadow in either view can show.
 struct ActorView {
@@ -36016,12 +37543,13 @@ struct ActorView {
     const auto cam = R.camera(v);
     view = Cull(cam.VP, true);
     int rc[4];
-    reflect = !R.lite && R.mirrorRect(cam.VP, v.eye, rc);
+    const float plane = R.mirrorPlane(v.eye, cam.fwd);
+    reflect = !R.lite && R.mirrorRect(cam.VP, v.eye, plane, rc);
     if (reflect) {
       mat4 M;
       M.m[5] = -1;
-      M.m[13] = 2 * R.mirrorPlane(v.eye, cam.fwd);
-      mirror = Cull(cam.VP * M, true);
+      M.m[13] = 2 * plane;
+      mirror = Cull(R.within(cam.VP * M, rc), true);
     }
     R.environment();  // use this picture's light even on a replay cut or a jump in time
     light = norm(vec3{R.sun.x, std::max(R.sun.y, .055f), R.sun.z});
@@ -36063,8 +37591,14 @@ struct Shelf {                  // heads that were in use lately, close ones and
   struct Slot {
     Bust b;
     int used = 0;
-    std::future<void> job;
-    bool ready() { return !job.valid() || job.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }
+    Look look;
+    std::atomic<int> state{0};  // 0 finished, 1 waits for a helper, 2 a helper is at it
+    bool ready() const { return !state.load(std::memory_order_acquire); }
+    void make() {
+      b.f = whoIs(look);
+      BustMaker(b, look, b.q).make();
+      b.split();
+    }
   };
   std::vector<std::unique_ptr<Slot>> s[2];
   Slot scratch;  // A full shelf must not evict an instance still queued for this frame.
@@ -36075,21 +37609,71 @@ struct Shelf {                  // heads that were in use lately, close ones and
     for (float x : {L.top.x, L.top.y, L.trim.x}) key = faceMix(key, (uint32_t)(x * 255));
     return key;
   }
-  // The head if it is there. Otherwise a helper starts on it, unless all places are taken by people still in view or two helpers are busy.
-  const Bust *find(const Look &L, int q, bool now) {
+  // Two helpers that stay: starting a thread for every head would cost the picture as much as a small head does.
+  std::mutex guard;
+  std::condition_variable news;
+  std::vector<Slot *> order;  // asked for and not begun
+  std::vector<std::thread> crew;
+  bool quit = false;
+  void open() {
+    while (crew.size() < 2) crew.emplace_back([this] {
+        std::unique_lock<std::mutex> l(guard);
+        for (;;) {
+          news.wait(l, [&] { return quit || !order.empty(); });
+          if (quit) return;
+          Slot *p = order.front();
+          order.erase(order.begin());
+          p->state = 2;
+          l.unlock();
+          p->make();
+          l.lock();
+          p->state.store(0, std::memory_order_release);
+          news.notify_all();
+        }
+      });
+  }
+  void ask(Slot *p) {
+    open();
+    {
+      std::lock_guard<std::mutex> l(guard);
+      p->state = 1;
+      order.push_back(p);
+    }
+    news.notify_all();
+  }
+  void wait(Slot *p) {  // whoever cannot do without it makes it himself, unless a helper has begun
+    std::unique_lock<std::mutex> l(guard);
+    if (p->state == 1) {
+      order.erase(std::find(order.begin(), order.end(), p));
+      l.unlock();
+      p->make();
+      p->state = 0;
+    } else
+      news.wait(l, [&] { return p->ready(); });
+  }
+  ~Shelf() {
+    {
+      std::lock_guard<std::mutex> l(guard);
+      quit = true;
+    }
+    news.notify_all();
+    for (auto &t : crew) t.join();
+  }
+  // The head if it is there. Otherwise a helper starts on it, unless all places are taken by people still in view or so many already wait for the helpers.
+  const Bust *find(const Look &L, int q, bool now, int most = 2) {
     const uint32_t key = keyOf(L, q);
     Slot *old = nullptr;
     int busy = 0;
     for (auto &p : s[q]) {
       if (p->b.key == key && p->b.q == q) {
         p->used = clock;
-        if (now && p->job.valid()) p->job.wait();
+        if (now && !p->ready()) wait(p.get());
         return p->ready() ? &p->b : nullptr;
       }
       if (!p->ready()) busy++;
       else if (!old || p->used < old->used) old = p.get();
     }
-    if (!now && busy > 1) return nullptr;
+    if (!now && busy >= most) return nullptr;
     if (s[q].size() < (q ? 16u : 128u)) {
       s[q].push_back(std::make_unique<Slot>());
       old = s[q].back().get();
@@ -36105,14 +37689,9 @@ struct Shelf {                  // heads that were in use lately, close ones and
     b.key = key;
     b.q = q;
     old->used = clock;
-    old->job = {};
-    auto make = [&b, L, q] {
-      b.f = whoIs(L);
-      BustMaker(b, L, q).make();
-      b.split();
-    };
-    if (now) make();
-    else old->job = std::async(std::launch::async, make);
+    old->look = L;
+    if (now) old->make();
+    else ask(old);
     return now ? &b : nullptr;
   }
 };
@@ -36122,8 +37701,8 @@ static const Bust &bustOf(const Look &L, int q) {
     if (const Bust *b = gShelf.find(L, 1, gFacesNow)) return *b;
   return *gShelf.find(L, 0, true);
 }
-static void expectFace(const Look &L, int q) {  // somebody is coming nearer
-  if (!gFacesNow) gShelf.find(L, q, false);
+static void expectFace(const Look &L, int q, int most = 2) {  // somebody is coming nearer
+  if (!gFacesNow) gShelf.find(L, q, false, most);
 }
 static float hash1(float x) { return fabsf(fmodf(sinf(x * 12.9898f) * 43758.547f, 1.f)); }
 // Only the render thread touches a rigid head's GL data, in the same order as the bodies.
@@ -36214,7 +37793,7 @@ static void drawBust(MB &m, const Bust &b, const mat4 &X, const mat4 &XN, const 
     const float n = floorf(t / 1.7f), k = smooth(0, .06f, t / 1.7f - n), h0 = hash1(n + seed * 3.7f), h1 = hash1(n + 1 + seed * 3.7f);
     auto dart = [](float h) { return h < .45f ? vec3{1, -.03f, 0} : vec3{1, -.10f + .16f * hash1(h * 91), .55f * (hash1(h * 37) - .5f)}; };
     look = norm(lerp(dart(h0), dart(h1), k));
-    const vec3 w0 = gWatch - xform(X, {.07f, .015f, 0});
+    const vec3 w0 = (gUnseen ? vec3{0, -1e6f, 0} : gWatch) - xform(X, {.07f, .015f, 0});
     if (float l = len(w0); l < 3.6f && l > .3f) {
       const vec3 q{dot(w0, ex), dot(w0, ey), dot(w0, ez)}, a = norm(q);
       const float on = smooth(3.6f, 2.8f, l) * smooth(.70f, .82f, a.x) * (hash1(floorf(t / 4.3f) + seed) < .8f);
@@ -36466,6 +38045,54 @@ static void netHand(Mesh &o, int grip, float h) {
   netHand(o, HandSculpt(grip), {-.012f, grip ? -.082f : -.092f, -.052f}, {grip == 1 ? .118f : .168f, .024f, .080f}, h);
 }
 
+// Four numbers at a time.
+#if defined(__SSE2__)
+#define ALWAYS inline __attribute__((always_inline))
+struct Four {
+  __m128 v;
+  ALWAYS Four(float f) : v(_mm_set1_ps(f)) {}
+  ALWAYS Four(__m128 q) : v(q) {}
+  ALWAYS explicit Four(const float *p) : v(_mm_loadu_ps(p)) {}
+  ALWAYS void to(float *p) const { _mm_storeu_ps(p, v); }
+};
+#undef ALWAYS
+static inline Four operator+(Four a, Four b) { return _mm_add_ps(a.v, b.v); }
+static inline Four operator-(Four a, Four b) { return _mm_sub_ps(a.v, b.v); }
+static inline Four operator*(Four a, Four b) { return _mm_mul_ps(a.v, b.v); }
+static inline Four operator/(Four a, Four b) { return _mm_div_ps(a.v, b.v); }
+static inline Four least(Four a, Four b) { return _mm_min_ps(a.v, b.v); }
+static inline Four most(Four a, Four b) { return _mm_max_ps(a.v, b.v); }
+static inline Four rootOf(Four a) { return _mm_sqrt_ps(a.v); }
+static inline bool anyBelow(Four a, Four b) { return _mm_movemask_ps(_mm_cmplt_ps(a.v, b.v)); }
+static inline Four below(Four a, Four b, Four yes, Four no) {  // a < b ? yes : no
+  const __m128 m = _mm_cmplt_ps(a.v, b.v);
+  return _mm_or_ps(_mm_and_ps(m, yes.v), _mm_andnot_ps(m, no.v));
+}
+#else
+struct Four {
+  float v[4];
+  Four() {}
+  Four(float f) : v{f, f, f, f} {}
+  explicit Four(const float *p) : v{p[0], p[1], p[2], p[3]} {}
+  void to(float *p) const { memcpy(p, v, sizeof v); }
+};
+template <class F>
+static inline Four eachOf(F &&f) {
+  Four r;
+  for (int i = 0; i < 4; i++) r.v[i] = f(i);
+  return r;
+}
+static inline Four operator+(const Four &a, const Four &b) { return eachOf([&](int i) { return a.v[i] + b.v[i]; }); }
+static inline Four operator-(const Four &a, const Four &b) { return eachOf([&](int i) { return a.v[i] - b.v[i]; }); }
+static inline Four operator*(const Four &a, const Four &b) { return eachOf([&](int i) { return a.v[i] * b.v[i]; }); }
+static inline Four operator/(const Four &a, const Four &b) { return eachOf([&](int i) { return a.v[i] / b.v[i]; }); }
+static inline Four least(const Four &a, const Four &b) { return eachOf([&](int i) { return a.v[i] < b.v[i] ? a.v[i] : b.v[i]; }); }
+static inline Four most(const Four &a, const Four &b) { return eachOf([&](int i) { return a.v[i] > b.v[i] ? a.v[i] : b.v[i]; }); }
+static inline Four rootOf(const Four &a) { return eachOf([&](int i) { return sqrtf(a.v[i]); }); }
+static inline bool anyBelow(const Four &a, const Four &b) { return a.v[0] < b.v[0] || a.v[1] < b.v[1] || a.v[2] < b.v[2] || a.v[3] < b.v[3]; }
+static inline Four below(const Four &a, const Four &b, const Four &yes, const Four &no) { return eachOf([&](int i) { return a.v[i] < b.v[i] ? yes.v[i] : no.v[i]; }); }
+#endif
+
 // ---- skinning ----
 struct Sec {
   vec3 c, a, b;
@@ -36483,12 +38110,13 @@ struct Skin {  // lofted cloth and limbs, plus trim laid on the last tube
   struct Arm {
     vec3 p[4];
     float r[4];
-    vec3 axis[3]{};
-    float length2[3]{};
+    float at[3][4]{}, axis[3][4]{}, per2[4]{}, r0[4]{}, dr[4]{};  // the three pieces side by side: start, way, one over its square, radius and how that grows
   } arm[2];          // the sleeves as the trunk sees them: from inside the chest over the shoulder to the elbow
-  Sec trunk[40];     // and the trunk as the sleeves see it
-  vec3 trunkN[40];
-  float trunkA[40], trunkB[40];  // half its width and depth there
+  struct Disc {
+    vec3 c, n, a, b;        // middle and axis; a and b: half the width and the depth, over their squares
+    float a2, b2[2], fk[2];  // one over the squares of both, and over f and k: in front, behind
+  } trunk[40];      // and the trunk as the sleeves see it
+  mutable int disc = 0;  // where the last question about it was
   vec3 box0[2], box1[2];         // room around each sleeve
   int trunks = 0, joins = 0, side = 0;  // joins: 1 this tube is the trunk, 2 it is the sleeve of that side
   float gather = 1;  // how much the cloth of a limb is gathered
@@ -36507,8 +38135,9 @@ struct Skin {  // lofted cloth and limbs, plus trim laid on the last tube
   float lr = 0, ll = 0;  // the first lap rows of a tube are kept off the thighs: start, direction, radius and length of each
   // Every section with the same segment count shares the outline and the front and back shaping weights.
   struct RingShape {
-    vec2 round[SEGS], square[SEGS];
-    float angle[SEGS], front[SEGS], back[SEGS];
+    vec2 round[SEGS];
+    float x[SEGS + 3], y[SEGS + 3], sx[SEGS + 3], sy[SEGS + 3], front[SEGS + 3], back[SEGS + 3];  // round, and squared off in front
+    float sin_[3][SEGS + 3], cos_[3][SEGS + 3];  // of one, two and three times the angle
   };
   static const RingShape &shape(int seg) {
     struct Shapes {
@@ -36520,8 +38149,9 @@ struct Skin {  // lofted cloth and limbs, plus trim laid on the last tube
           for (int i = 0; i <= n; i++) {
             const float a = TAU * (i % n) / n, c = cosf(a), t = sinf(a);
             r.round[i] = {sgn(c) * fabsf(c) + 1e-6f, sgn(t) * fabsf(t)};
-            r.square[i] = {sgn(c) * powf(fabsf(c), .58f) + 1e-6f, sgn(t) * powf(fabsf(t), .58f)};
-            r.angle[i] = a;
+            r.x[i] = r.sx[i] = r.round[i].x, r.y[i] = r.sy[i] = r.round[i].y;
+            if (r.y[i] > 0) r.sx[i] = sgn(c) * powf(fabsf(c), .58f) + 1e-6f, r.sy[i] = sgn(t) * powf(fabsf(t), .58f);
+            for (int k = 0; k < 3; k++) r.sin_[k][i] = sinf(a * (k + 1)), r.cos_[k][i] = cosf(a * (k + 1));
             r.front[i] = g(a - PI / 2 - .47f, .34f) + g(a - PI / 2 + .47f, .34f);
             r.back[i] = g(a - PI * 1.5f - .50f, .42f) + g(a - PI * 1.5f + .50f, .42f);
           }
@@ -36567,9 +38197,12 @@ struct Skin {  // lofted cloth and limbs, plus trim laid on the last tube
   void setArms() {  // call when both sleeves and weld are known
     for (int q = 0; q < 2; q++) {
       Arm &A = arm[q];
-      for (int i = 0; i < 3; i++) {
-        A.axis[i] = A.p[i + 1] - A.p[i];
-        A.length2[i] = dot(A.axis[i], A.axis[i]);
+      for (int k = 0; k < 4; k++) {
+        const int i = std::min(k, 2);
+        const vec3 e = A.p[i + 1] - A.p[i];
+        A.at[0][k] = A.p[i].x, A.at[1][k] = A.p[i].y, A.at[2][k] = A.p[i].z;
+        A.axis[0][k] = e.x, A.axis[1][k] = e.y, A.axis[2][k] = e.z;
+        A.per2[k] = 1 / std::max(dot(e, e), 1e-12f), A.r0[k] = A.r[i], A.dr[k] = A.r[i + 1] - A.r[i];
       }
       box0[q] = box1[q] = A.p[0];
       for (int i = 0; i < 4; i++) {
@@ -36584,47 +38217,57 @@ struct Skin {  // lofted cloth and limbs, plus trim laid on the last tube
     return p.x < box0[q].x - f || p.y < box0[q].y - f || p.z < box0[q].z - f || p.x > box1[q].x + f || p.y > box1[q].y + f || p.z > box1[q].z + f;
   }
   void setTrunk(const Sec *s, int n_) {
-    between(s, n_, 3, trunk);
+    Sec g[40];
+    between(s, n_, 3, g);
     trunks = (n_ - 1) * 3 + 1;
-    for (int j = 0; j < trunks; j++) trunkN[j] = norm(cross(trunk[j].b, trunk[j].a)), trunkA[j] = len(trunk[j].a), trunkB[j] = len(trunk[j].b);
-    if (dot(trunkN[0], trunk[trunks - 1].c - trunk[0].c) < 0)
-      for (int j = 0; j < trunks; j++) trunkN[j] = -trunkN[j];
+    disc = 0;
+    const bool over = dot(cross(g[0].b, g[0].a), g[trunks - 1].c - g[0].c) < 0;
+    for (int j = 0; j < trunks; j++) {
+      const Sec &q = g[j];
+      const vec3 up = norm(cross(q.b, q.a));
+      const float a2 = 1 / dot(q.a, q.a), b2 = 1 / dot(q.b, q.b), f = 1 / q.f, k = 1 / q.k;
+      trunk[j] = {q.c, over ? -up : up, q.a * a2, q.b * b2, a2, {b2 * f * f, b2 * k * k}, {f, k}};
+    }
   }
   // How far a place is outside a sleeve, the way out, and how freely the cloth runs into the trunk there: on the shoulder, but not down by the elbow.
   static float armAt(const Arm &A, vec3 p, vec3 &g, float &k) {
-    float d = 0;
-    for (int i = 0; i < 3; i++) {
-      const vec3 e = A.axis[i];
-      vec3 q = p - A.p[i];
-      const float t = clampf(dot(q, e) / A.length2[i], 0, 1);
-      q -= e * t;
-      const float l = len(q), x = l - lerp(A.r[i], A.r[i + 1], t), kk = i < 2 ? 1.f : 1 - smooth(.0f, .55f, t);
-      const vec3 n = l > 1e-6f ? q / l : vec3{0, 1, 0};
-      if (!i) d = x, g = n, k = kk;
-      else {
-        const float h = clampf(.5f + .5f * (d - x) / .02f, 0, 1);
-        d = lerp(d, x, h) - .02f * h * (1 - h), g = lerp(g, n, h), k = lerp(k, kk, h);
-      }
+    const Four x = Four(p.x) - Four(A.at[0]), y = Four(p.y) - Four(A.at[1]), z = Four(p.z) - Four(A.at[2]), ex(A.axis[0]), ey(A.axis[1]), ez(A.axis[2]);
+    const Four t = least(most((x * ex + y * ey + z * ez) * Four(A.per2), 0.f), 1.f), qx = x - ex * t, qy = y - ey * t, qz = z - ez * t, l = rootOf(qx * qx + qy * qy + qz * qz);
+    float T[4], L[4], X[4], Y[4], Z[4], out[4];
+    t.to(T), l.to(L), qx.to(X), qy.to(Y), qz.to(Z), (l - Four(A.r0) - Four(A.dr) * t).to(out);
+    auto way = [&](int i) { return L[i] > 1e-6f ? vec3{X[i], Y[i], Z[i]} / L[i] : vec3{0, 1, 0}; };
+    float d = out[0];
+    g = way(0), k = 1;
+    for (int i = 1; i < 3; i++) {
+      const float h = clampf(.5f + .5f * (d - out[i]) / .02f, 0, 1);
+      if (h <= 0) continue;
+      d = lerp(d, out[i], h) - .02f * h * (1 - h), g = lerp(g, way(i), h), k = lerp(k, i < 2 ? 1.f : 1 - smooth(.0f, .55f, T[i]), h);
     }
     g = norm(g);
     return d;
   }
   float trunkAt(vec3 p, vec3 &g) const {
-    int lo = 0, hi = trunks - 1;
-    while (hi - lo > 1) {
-      const int m = (lo + hi) / 2;
-      (dot(p - trunk[m].c, trunkN[m]) > 0 ? lo : hi) = m;
+    auto over = [&](int j) { return dot(p - trunk[j].c, trunk[j].n); };
+    float h0 = over(disc), h1 = over(disc + 1);
+    if (!(h0 > 0 && h1 <= 0)) {
+      int lo = 0, hi = trunks - 1;
+      while (hi - lo > 1) {
+        const int m = (lo + hi) / 2;
+        (over(m) > 0 ? lo : hi) = m;
+      }
+      disc = lo, h0 = over(lo), h1 = over(hi);
     }
     vec3 g0, g1;
-    auto flat_ = [&](int j, vec3 &n) {
-      const Sec &s = trunk[j];
+    auto flat_ = [&](const Disc &s, vec3 &n) {
       const vec3 q = p - s.c;
-      const float A = trunkA[j], B0 = trunkB[j], x = dot(q, s.a) / A, y = dot(q, s.b) / B0, B = B0 * (y > 0 ? s.f : s.k), u = x / A, v = y / B, k0 = sqrtf(u * u + v * v), k1 = sqrtf(u * u / (A * A) + v * v / (B * B)) + 1e-6f;
-      n = s.a * (u / (A * A * k1)) + s.b * (v / (B * B0 * k1));
-      return k0 * (k0 - 1) / k1;
+      const float u = dot(q, s.a), y = dot(q, s.b);
+      const int e = y > 0 ? 0 : 1;
+      const float v = y * s.fk[e], k0 = sqrtf(u * u + v * v), k1 = 1 / (sqrtf(u * u * s.a2 + v * v * s.b2[e]) + 1e-6f);
+      n = s.a * (u * k1) + s.b * (v * s.fk[e] * k1);
+      return k0 * (k0 - 1) * k1;
     };
-    const float d0 = flat_(lo, g0), d1 = flat_(hi, g1), h0 = dot(p - trunk[lo].c, trunkN[lo]), h1 = dot(p - trunk[hi].c, trunkN[hi]), x = clampf(h0 / std::max(h0 - h1, 1e-5f), 0, 1);
-    g = lerp(g0, g1, x) + trunkN[lo] * clampf((d1 - d0) / std::max(h0 - h1, 1e-3f), -3.f, 3.f);
+    const float d0 = flat_(trunk[disc], g0), d1 = flat_(trunk[disc + 1], g1), x = clampf(h0 / std::max(h0 - h1, 1e-5f), 0, 1);
+    g = lerp(g0, g1, x) + trunk[disc].n * clampf((d1 - d0) / std::max(h0 - h1, 1e-3f), -3.f, 3.f);
     const float m = len(g) + 1e-6f;
     g = g / m;
     return lerp(d0, d1, x) / m;
@@ -36733,7 +38376,7 @@ struct Skin {  // lofted cloth and limbs, plus trim laid on the last tube
   void tube(const Sec *s, int n_, int seg, int c0 = 1, int c1 = 1) {  // caps: 0 open, 1 flat, 2 hollow and dark like a sleeve end
     sg = seg;
     const RingShape &ring = shape(seg);
-    const vec2 *t = ring.round, *t2 = ring.square;
+    const vec2 *t = ring.round;
     int w = seg + 1;
     Sec dense[72];
     const int sub = std::min(fine, 71 / std::max(1, n_ - 1));
@@ -36746,30 +38389,37 @@ struct Skin {  // lofted cloth and limbs, plus trim laid on the last tube
     n = n_;
     run[0] = 0;
     for (int j = 1; j < n; j++) run[j] = run[j - 1] + len(s[j].c - s[j - 1].c);
-    for (int j = 0; j < n; j++)
-      for (int i = 0; i <= seg; i++) {
-        float q = t[i].y > 0 ? s[j].sq : 0, x = lerp(t[i].x, t2[i].x, q), y = lerp(t[i].y, t2[i].y, q);
-        P[j * w + i] = s[j].c + s[j].a * x + s[j].b * (y * (y > 0 ? s[j].f : s[j].k));
-      }
-    if (fab >= 0)
-      for (int j = 0; j < n; j++) {
-        const Sec &c = s[j];
-        const float y = run[j], sm = c.mat == M_CLOTH ? c.fold * .0085f * smooth(0, .02f, std::min(y, run[n - 1] - y)) * smooth(.012f, .055f, len(c.a)) : 0;
-        if (sm <= 0 && c.two == 0 && c.rear == 0) continue;
-        for (int i = 0; i <= seg; i++) {
-          const float a = ring.angle[i];
-          vec3 &p = P[j * w + i];
-          const vec3 o = norm(p - c.c);
-          float h = 0;
-          if (sm > 0) {
-            const float f1 = sinf(2 * a + y * 47 + seed), f2 = sinf(3 * a - y * 61 + seed * 1.7f), f3 = sinf(a + y * 97 + seed * 2.3f);
-            h += sm * (.62f * f1 * fabsf(f1) + .45f * f2 + .40f * f3 + (keep ? .75f : 0.f));
-          }
-          if (c.two != 0) h += c.two * ring.front[i];
-          if (c.rear != 0) h += c.rear * ring.back[i];
-          p += o * h;
+    for (int j = 0; j < n; j++) {
+      const Sec &c = s[j];
+      const float y = run[j], sm = fab >= 0 && c.mat == M_CLOTH ? c.fold * .0085f * smooth(0, .02f, std::min(y, run[n - 1] - y)) * smooth(.012f, .055f, len(c.a)) : 0;
+      const bool folds = sm > 0, bulges = fab >= 0 && (c.two != 0 || c.rear != 0);
+      float si[3] = {}, co[3] = {};  // how far each of the three waves of the cloth has turned in this row
+      if (folds)
+        for (int k = 0; k < 3; k++) {
+          const float a = k == 0 ? y * 97 + seed * 2.3f : k == 1 ? y * 47 + seed : seed * 1.7f - y * 61;
+          si[k] = sinf(a), co[k] = cosf(a);
         }
+      auto wave = [&](int k, int i) { return Four(ring.sin_[k] + i) * co[k] + Four(ring.cos_[k] + i) * si[k]; };
+      float px[SEGS + 3], py[SEGS + 3], pz[SEGS + 3];
+      for (int i = 0; i <= seg; i += 4) {
+        Four x(ring.x + i), v(ring.y + i);
+        if (c.sq != 0) x = x + (Four(ring.sx + i) - x) * c.sq, v = v + (Four(ring.sy + i) - v) * c.sq;
+        v = most(v, 0.f) * c.f + least(v, 0.f) * c.k;
+        const Four dx = x * c.a.x + v * c.b.x, dy = x * c.a.y + v * c.b.y, dz = x * c.a.z + v * c.b.z;
+        Four out = 1.f;
+        if (folds || bulges) {
+          Four h = 0.f;
+          if (folds) {
+            const Four f1 = wave(1, i);
+            h = (f1 * most(f1, Four(0.f) - f1) * .62f + wave(2, i) * .45f + wave(0, i) * .40f + (keep ? .75f : 0.f)) * sm;
+          }
+          if (bulges) h = h + Four(ring.front + i) * c.two + Four(ring.back + i) * c.rear;
+          out = out + h / most(rootOf(dx * dx + dy * dy + dz * dz), 1e-8f);
+        }
+        (dx * out + c.c.x).to(px + i), (dy * out + c.c.y).to(py + i), (dz * out + c.c.z).to(pz + i);
       }
+      for (int i = 0; i <= seg; i++) P[j * w + i] = {px[i], py[i], pz[i]};
+    }
     if (const int laps = std::min(lap * sub_, n)) {  // the thighs push the cloth out, every thread straight away from the middle, so that it never folds over itself
       static thread_local float need[ROWS * SEGS], push[ROWS * SEGS];
       static thread_local vec3 way[ROWS * SEGS];
@@ -36820,21 +38470,47 @@ struct Skin {  // lofted cloth and limbs, plus trim laid on the last tube
         }
       }
     }
-    static thread_local float soft[ROWS * SEGS];
+    static thread_local float soft[ROWS * SEGS], loose[ROWS * SEGS * 3];
+    static thread_local vec3 eased[ROWS * SEGS];
     bool creased = false;
+    int soft0 = n, soft1 = -1;  // the rows in which anything is soft
     if (bent) std::fill(soft, soft + n * w, 0.f);
     auto even = [&](auto *q, int j, int i) { return (q[j * w + (i ? i - 1 : seg - 1)] + q[j * w + (i + 1 == seg ? 0 : i + 1)] + q[std::max(0, j - 1) * w + i] + q[std::min(n - 1, j + 1) * w + i]) * .25f; };
+    // Rows j0 to j1 of q moved towards the middle of their neighbours, as far as loose says, into eased.
+    auto ease = [&](const vec3 *q, int j0, int j1) {
+      for (int j = j0; j <= j1; j++) {
+        float row[(SEGS + 2) * 3];
+        memcpy(row, q + j * w + seg - 1, sizeof(vec3));
+        memcpy(row + 3, q + j * w, sizeof(vec3) * seg);
+        memcpy(row + 3 + seg * 3, q + j * w, sizeof(vec3));
+        const float *lo = &q[std::max(0, j - 1) * w].x, *hi = &q[std::min(n - 1, j + 1) * w].x, *k = loose + j * w * 3;
+        float *to = &eased[j * w].x;
+        for (int x = 0; x < seg * 3; x++) to[x] = row[x + 3] + ((row[x] + row[x + 6] + lo[x] + hi[x]) * .25f - row[x + 3]) * k[x];
+      }
+    };
+    auto loosen = [&](int j0, int j1, float most) {
+      for (int j = j0; j <= j1; j++)
+        for (int i = 0; i < seg; i++)
+          for (int x = 0; x < 3; x++) loose[(j * w + i) * 3 + x] = most * soft[j * w + i];
+    };
     auto apart = [&](int most) {
       // A spacing correction can only change its two neighbouring gaps.
       // Keep the order of the forward sweep, and skip rows already settled.
       vec3 dir[ROWS];
-      float least[ROWS];
-      bool active[ROWS]{};
+      float least_[ROWS];
+      static thread_local float at[ROWS][3][SEGS + 3], moved[ROWS][SEGS + 3];  // the corners of each row by coordinate, and whether they had to give way
+      for (int j = 0; j < n; j++) {
+        for (int i = 0; i < seg + 3; i++) {
+          const vec3 q = P[j * w + std::min(i, seg)];
+          at[j][0][i] = q.x, at[j][1][i] = q.y, at[j][2][i] = q.z, moved[j][i] = 0;
+        }
+      }
+      bool active[ROWS]{}, moves = false;
       for (int j = 0; j + 1 < n; ++j) {
         const vec3 way = s[j + 1].c - s[j].c;
         const float l = len(way);
         dir[j] = l < 1e-5f ? vec3{} : way / l;
-        least[j] = l < 1e-5f ? 0.f : std::min(.0012f, l * .3f);
+        least_[j] = l < 1e-5f ? 0.f : std::min(.0012f, l * .3f);
         active[j] = l >= 1e-5f;
       }
       for (int it = 0; it < most; ++it) {
@@ -36842,65 +38518,92 @@ struct Skin {  // lofted cloth and limbs, plus trim laid on the last tube
         for (int j = 0; j + 1 < n; ++j) {
           if (!active[j]) continue;
           active[j] = false;
-          for (int i = 0; i < seg; ++i) {
-            const float gap = dot(P[(j + 1) * w + i] - P[j * w + i], dir[j]);
-            if (gap > least[j] - 1e-5f) continue;
-            const vec3 m = dir[j] * ((least[j] - gap) * .5f);
-            P[j * w + i] -= m;
-            P[(j + 1) * w + i] += m;
-            soft[j * w + i] = soft[(j + 1) * w + i] = 1;
+          auto &a = at[j], &b = at[j + 1];
+          for (int i = 0; i < seg; i += 4) {
+            const Four ax(a[0] + i), ay(a[1] + i), az(a[2] + i), bx(b[0] + i), by(b[1] + i), bz(b[2] + i);
+            const Four gap = (bx - ax) * dir[j].x + (by - ay) * dir[j].y + (bz - az) * dir[j].z, edge = least_[j] - 1e-5f;
+            if (!anyBelow(gap, edge)) continue;
+            const Four m = below(gap, edge, (Four(least_[j]) - gap) * .5f, 0.f), mx = m * dir[j].x, my = m * dir[j].y, mz = m * dir[j].z;
+            (ax - mx).to(a[0] + i), (ay - my).to(a[1] + i), (az - mz).to(a[2] + i), (bx + mx).to(b[0] + i), (by + my).to(b[1] + i), (bz + mz).to(b[2] + i);
+            below(gap, edge, 1.f, Four(moved[j] + i)).to(moved[j] + i), below(gap, edge, 1.f, Four(moved[j + 1] + i)).to(moved[j + 1] + i);
             active[j] = true;
           }
           if (active[j]) {
+            soft0 = std::min(soft0, j), soft1 = std::max(soft1, j + 1);
             if (j) active[j - 1] = true;
             active[j + 1] = true;
             any = true;
           }
         }
         if (!any) break;
-        creased = true;
+        creased = moves = true;
       }
+      if (moves)
+        for (int j = 0; j < n; j++)
+          for (int i = 0; i < seg; i++)
+            if (moved[j][i] > 0) P[j * w + i] = {at[j][0][i], at[j][1][i], at[j][2][i]}, soft[j * w + i] = 1;
     };
     if (bent) {
       apart(40);
       if (creased) {
-        static thread_local vec3 r[ROWS * SEGS];
         static thread_local float f[ROWS * SEGS];
         for (int it = 0; it < 4; it++) {  // the surroundings take part, less and less
-          for (int j = 0; j < n; j++)
+          soft0 = std::max(0, soft0 - 1), soft1 = std::min(n - 1, soft1 + 1);
+          for (int j = soft0; j <= soft1; j++)
             for (int i = 0; i < seg; i++) f[j * w + i] = std::max(soft[j * w + i], even(soft, j, i) * 1.25f);
-          for (int k = 0; k < n * w; k++) soft[k] = std::min(1.f, f[k]);
+          for (int j = soft0; j <= soft1; j++)
+            for (int i = 0; i < seg; i++) soft[j * w + i] = std::min(1.f, f[j * w + i]);
         }
+        const int j0 = std::max(1, soft0), j1 = std::min(n - 2, soft1);
+        loosen(j0, j1, .6f);
         for (int it = 0; it < 10; it++) {
-          for (int j = 1; j + 1 < n; j++)
-            for (int i = 0; i < seg; i++) r[j * w + i] = lerp(P[j * w + i], even(P, j, i), .6f * soft[j * w + i]);
-          for (int j = 1; j + 1 < n; j++) std::copy(r + j * w, r + j * w + seg, P + j * w);
+          ease(P, j0, j1);
+          for (int j = j0; j <= j1; j++) std::copy(eased + j * w, eased + j * w + seg, P + j * w);
         }
         apart(20);
       }
     }
     if (bent)
       for (int j = 0; j < n; j++) P[j * w + seg] = P[j * w];
-    for (int j = 0; j < n; j++) {
-      const vec3 *row = P + j * w, *hi = P + std::min(j + 1, n - 1) * w, *lo = P + std::max(j - 1, 0) * w;
-      for (int i = 0; i < seg; i++) {
-        vec3 nn = cross(row[i + 1] - row[i ? i - 1 : seg - 1], hi[i] - lo[i]), rad = row[i] - s[j].c;
-        if (dot(nn, nn) < 1e-16f) nn = rad;
-        if (dot(nn, rad) < 0) nn = -nn;
-        N[j * w + i] = norm(nn);
+    {
+      float at[3][3][SEGS + 5] = {};  // the row before, this one and the next, and in each the last corner once more in front of the first
+      auto take = [&](int j, float (*o)[SEGS + 5]) {
+        const vec3 *q = P + j * w;
+        o[0][0] = q[seg - 1].x, o[1][0] = q[seg - 1].y, o[2][0] = q[seg - 1].z;
+        for (int i = 0; i <= seg; i++) o[0][i + 1] = q[i].x, o[1][i + 1] = q[i].y, o[2][i + 1] = q[i].z;
+      };
+      take(0, at[1]);
+      memcpy(at[0], at[1], sizeof at[0]);
+      for (int j = 0; j < n; j++) {
+        const auto &lo = at[j % 3], &row = at[(j + 1) % 3];
+        auto &hi = at[(j + 2) % 3];
+        take(std::min(j + 1, n - 1), hi);
+        const vec3 c = s[j].c;
+        float nx[SEGS + 3], ny[SEGS + 3], nz[SEGS + 3];
+        for (int i = 0; i < seg; i += 4) {
+          const Four ux = Four(row[0] + i + 2) - Four(row[0] + i), uy = Four(row[1] + i + 2) - Four(row[1] + i), uz = Four(row[2] + i + 2) - Four(row[2] + i);
+          const Four vx = Four(hi[0] + i + 1) - Four(lo[0] + i + 1), vy = Four(hi[1] + i + 1) - Four(lo[1] + i + 1), vz = Four(hi[2] + i + 1) - Four(lo[2] + i + 1);
+          const Four rx = Four(row[0] + i + 1) - c.x, ry = Four(row[1] + i + 1) - c.y, rz = Four(row[2] + i + 1) - c.z;
+          Four x = uy * vz - uz * vy, y = uz * vx - ux * vz, z = ux * vy - uy * vx, d = x * x + y * y + z * z;
+          x = below(d, 1e-16f, rx, x), y = below(d, 1e-16f, ry, y), z = below(d, 1e-16f, rz, z);
+          const Four l = rootOf(x * x + y * y + z * z), k = below(x * rx + y * ry + z * rz, 0.f, -1.f, 1.f) / most(l, 1e-8f);
+          (x * k).to(nx + i), below(l, 1e-8f, 1.f, y * k).to(ny + i), (z * k).to(nz + i);
+        }
+        for (int i = 0; i < seg; i++) N[j * w + i] = {nx[i], ny[i], nz[i]};
+        N[j * w + seg] = N[j * w];
       }
-      N[j * w + seg] = N[j * w];
     }
-    if (creased)
+    if (creased) {
+      loosen(soft0, soft1, .7f);
       for (int it = 0; it < 6; it++) {
-        static thread_local vec3 r[ROWS * SEGS];
-        for (int j = 0; j < n; j++)
-          for (int i = 0; i < seg; i++) {
-            const vec3 m = lerp(N[j * w + i], even(N, j, i), .7f * soft[j * w + i]);
-            r[j * w + i] = dot(m, m) > .01f ? norm(m) : N[j * w + i];
-          }
-        for (int j = 0; j < n; j++) std::copy(r + j * w, r + j * w + seg, N + j * w), N[j * w + seg] = N[j * w];
+        ease(N, soft0, soft1);
+        for (int j = soft0; j <= soft1; j++) {
+          for (int i = 0; i < seg; i++)
+            if (const vec3 m = eased[j * w + i]; dot(m, m) > .01f) N[j * w + i] = m / len(m);
+          N[j * w + seg] = N[j * w];
+        }
       }
+    }
     if (keep) std::copy(P, P + n * w, TP), std::copy(N, N + n * w, TN), tn = n, tw = w;
     vec3 hole[SEGS], holeN[SEGS];
     int holes = 0;
@@ -36929,13 +38632,15 @@ struct Skin {  // lofted cloth and limbs, plus trim laid on the last tube
     uint32_t base = (uint32_t)mb->out->v.size();
     const float round_ = fab >= 0 ? PI * (len(s[n / 2].a) + len(s[n / 2].b)) : .9f;
     for (int j = 0; j < n; j++) {
-      Vtx v = clothVertex({}, {}, {0, fab >= 0 ? run[j] + seed : .35f * j}, s[j].col, s[j].mat, s[j].fold);
+      const Vtx v = clothVertex({}, {}, {0, fab >= 0 ? run[j] + seed : .35f * j}, s[j].col, s[j].mat, s[j].fold);
+      Vtx line[SEGS];
       for (int i = 0; i <= seg; i++) {  // the seam at i == seg is a duplicate of the first point
-        v.p = P[j * w + i];
-        v.n = N[j * w + i];
-        v.uv.x = round_ * i / seg;
-        mb->out->v.push_back(v);
+        line[i] = v;
+        line[i].p = P[j * w + i];
+        line[i].n = N[j * w + i];
+        line[i].uv.x = round_ * i / seg;
       }
+      mb->out->v.insert(mb->out->v.end(), line, line + w);
     }
     if (holes == seg) {
       const uint32_t b0 = (uint32_t)mb->out->v.size();
@@ -37135,13 +38840,20 @@ struct Outfit {
   bool nearHead;
   const Bust *face;
   const Mesh *shoes = nullptr, *hand[2] = {}, *hat = nullptr, *glasses = nullptr;
+  int only = 0;  // 1 legs, 2 trunk and what is worn on it, 3 and 4 an arm each, 5 head: so that several helpers can work on one person. 0: all of him
 };
 static Outfit outfitFor(const Skel &s, const Look &L, int lod) {
   const vec3 head = s.j[J_HEAD] + norm(s.j[J_NECK] - s.j[J_CHEST]) * HEAD_UP;
   const bool close_ = lod < 2 && len(head - gLens) * gLensZoom < 3.4f;
   const int Q = L.hero || close_ ? 2 : lod ? 0 : 1;
-  const Bust *face = lod < 2 ? &bustOf(L, close_) : nullptr;
+  const Bust *face = nullptr;
+  if (lod == 1 && !gFacesNow && len(head - gLens) * gLensZoom > 10) {  // in the middle distance he goes without a face for the few pictures until a helper has made it
+    face = gShelf.find(L, 0, false, 99);
+    if (!face) lod = 2;
+  }
+  if (lod < 2 && !face) face = &bustOf(L, close_);
   if (lod == 0 && !close_ && len(head - gLens) * gLensZoom < 6.5f) expectFace(L, 1);
+  if (lod == 2 && len(head - gLens) * gLensZoom < 46) expectFace(L, 0);  // on foot, at a wheel or on a saddle: soon his head will be wanted
   // Keep the normal face requests above. A sudden camera turn must find the same heads ready.
   if (lod < 2 && gActorView.active) {
     if (gActorView.off(s, false))
@@ -37159,8 +38871,11 @@ static Outfit outfitFor(const Skel &s, const Look &L, int lod) {
   }
   return kit;
 }
+// While the city's people are gathered, whoever goes into the mesh of the picture is left to helpers: see Cast.
+static bool (*gLend)(const MB &m, const Skel &s, const Look &L, int lod, const Mood &mood) = nullptr;
 static void drawPerson(MB &m, const Skel &s, const Look &L, int lod, const Mood &mood = Mood(),
                        const Outfit *prepared = nullptr, mat4 *later = nullptr) {  // lod 0 near, 1 middle, 2 far
+  if (!prepared && gLend && gLend(m, s, L, lod, mood)) return;
   vec3 j[J_N];
   memcpy(j, s.j, sizeof j);
   {  // the joints are those of the simulation; the head is carried a little higher than they say
@@ -37171,10 +38886,15 @@ static void drawPerson(MB &m, const Skel &s, const Look &L, int lod, const Mood 
   Skin &sk = *scratch;
   sk.mb = &m;
   const Outfit kit = prepared ? *prepared : outfitFor(s, L, lod);
+  // The last job of this helper may have been a part of somebody else, and that leaves things half way.
+  sk.gather = 1, sk.elbow = 0, sk.lap = sk.upper = sk.side = sk.trunks = sk.disc = 0;
+  sk.level0 = .10f, sk.level1 = .45f, sk.sink = .0030f, sk.dive0 = -1.02f, sk.dive1 = -.46f, sk.weld = .05f;
+  sk.rooted = sk.keep = sk.stitch = sk.bent = false;
   lod = kit.lod;
   const bool close_ = kit.nearHead;
   const int Q = kit.detail, sg = Q == 2 ? 40 : Q ? 18 : 8, tt = L.topT;
   const Bust *face = kit.face;
+  const bool legs = kit.only < 2, body = !kit.only || kit.only == 2, arms = !kit.only || kit.only == 3 || kit.only == 4, crown = !kit.only || kit.only == 5;
   const vec3 flesh = face ? face->f.skin : L.skin;
   auto bluish = [](vec3 c) { return c.z > c.x * 1.45f && c.y > c.x * 1.05f; };
   const float lt = L.top.x + L.top.y + L.top.z;
@@ -37342,7 +39062,7 @@ static void drawPerson(MB &m, const Skel &s, const Look &L, int lod, const Mood 
   sk.gather = .5f;
   bool bare = L.skirt;
   vec3 pc = tt == 3 ? T : L.pants;
-  {  // what a long coat hides has the coat's colour, so nothing dark shows through it in mid stride
+  if (legs) {  // what a long coat hides has the coat's colour, so nothing dark shows through it in mid stride
     const float V[] = {-.182f, -.165f, -.135f, -.09f, -.03f, .04f, .10f};
     for (float v : V)
       g[n++] = ring(v, (1.02f + lift * (bare || tt == 3 ? 0 : 1.6f) * smooth(-.105f, -.16f, v)) * (v < -.17f ? .72f : 1) * (1 - .10f * smooth(-.03f, .05f, v)), .002f - .004f * smooth(-.03f, .05f, v), pc * (v < -.17f ? .7f : 1));
@@ -37353,7 +39073,8 @@ static void drawPerson(MB &m, const Skel &s, const Look &L, int lod, const Mood 
       sk.ribbon(5, 6, 0, 0, .012f, .012f, pc * .7f);
     }
   }
-  for (int q = 0; q < 2; q++) {
+  if (!legs && !bare && !(L.wear & WR_SHORTS)) sk.seed += 1.9f;  // the cloth falls as if they had been there
+  for (int q = 0; q < 2 && legs; q++) {
     vec3 hp = j[q ? J_HIPR : J_HIPL], kn = j[q ? J_KNR : J_KNL], an = j[q ? J_ANR : J_ANL], to = j[q ? J_TOER : J_TOEL], leg = norm(an - kn), f = norm(to - an),
          uf = an - j[q ? J_SOR : J_SOL];
     float ul = len(uf);
@@ -37444,7 +39165,7 @@ static void drawPerson(MB &m, const Skel &s, const Look &L, int lod, const Mood 
     sk.fab = fabLeg;
     stamp(m, *kit.shoes, frame(f, uf, sd, an, L.fem ? .90f : 1), pal);
   }
-  if (L.skirt) {
+  if (L.skirt && legs) {
     n = 0;
     const float in = tt == 0 ? 0 : .012f;  // under a jacket it lies close
     const float v0 = (tt == 0 ? -.02f : tt == 1 ? -.075f : tt == 2 || tt == 3 ? -.10f : tt == 4 ? -.17f : tt == 5 ? -.045f : -.055f) + .022f;
@@ -37552,13 +39273,14 @@ static void drawPerson(MB &m, const Skel &s, const Look &L, int lod, const Mood 
     sk.setArms();
     sk.joins = 1;
   }
+  if (legs && !arms) return;
   sk.keep = true;
-  sk.tube(g, n, sg + 2, tt == 1 || tt == 6 ? 1 : 2, tt == 1 ? 2 : 1);
+  if (body) sk.tube(g, n, sg + 2, tt == 1 || tt == 6 ? 1 : 2, tt == 1 ? 2 : 1);
   sk.joins = 0;
   sk.keep = false;
   sk.lap = 0;
   const int ts = sk.sub_;
-  if ((L.wear & WR_APRON) && Q) {
+  if ((L.wear & WR_APRON) && Q && body) {
     Sec c[] = {drape(.30f, .152f, L.trim), drape(.74f, .134f, L.trim)};
     sk.apron(7, c, 2, L.trim);
   }
@@ -37697,13 +39419,13 @@ static void drawPerson(MB &m, const Skel &s, const Look &L, int lod, const Mood 
       return on_(x * lerp(.0190f, .0115f, s) * fx, lerp(.519f, .481f, s), .003f + (.0125f - .002f * s) * sqrtf(std::max(0.f, 1 - x * x)) * smooth(-.25f, .15f, s) * smooth(1.25f, .85f, s));
     }, col * 1.04f, 1.f);
   };
-  if (!Q && lod < 2 && lapels) {  // from farther off: a wedge of shirt, and a tie on it
+  if (!Q && lod < 2 && lapels && body) {  // from farther off: a wedge of shirt, and a tie on it
     patch(4, 2, [&](float s, float f) { const float v = lerp(.495f, deep, s); return on_((f * 2 - 1) * roll(v), v, .005f); }, under, 1.f);
     if (tt == 4) patch(4, 2, [&](float s, float f) { return on_((f * 2 - 1) * lerp(.012f, .020f, s) * smooth(1.04f, .9f, s), lerp(.485f, deep, s), .010f); }, L.trim, 1.f);
   }
-  if (!Q && lod < 2 && tied) patch(6, 2, [&](float s, float f) { return on_((f * 2 - 1) * lerp(.012f, .034f, s), lerp(.490f, .05f, s), .009f); }, L.trim, 1.f);
-  if (tee && L.hero) sk.print(6, 8, .75f - .115f, .75f + .115f, Kit::tBoard);
-  if (Q) {
+  if (!Q && lod < 2 && tied && body) patch(6, 2, [&](float s, float f) { return on_((f * 2 - 1) * lerp(.012f, .034f, s), lerp(.490f, .05f, s), .009f); }, L.trim, 1.f);
+  if (tee && L.hero && body) sk.print(6, 8, .75f - .115f, .75f + .115f, Kit::tBoard);
+  if (Q && body) {
     if (!lapels && !shirt && tt != 0 && tt != 1 && !L.open) {  // a zip in its placket
       sk.ribbon(bot, jt, .25f, .25f, .0105f, .0105f, T * .84f, .0024f);
       sk.ribbon(bot, jt, .25f, .25f, .0030f, .0030f, tt == 3 ? T * .5f : vec3{.40f, .40f, .41f}, .0040f);
@@ -37789,7 +39511,7 @@ static void drawPerson(MB &m, const Skel &s, const Look &L, int lod, const Mood 
     }
     sk.fab = fabTop;
   }
-  if (tt == 1 && L.hatT != 5) {  // hood lying on the shoulders
+  if (tt == 1 && L.hatT != 5 && body) {  // hood lying on the shoulders
     static const float H[][4] = {{.022f, .452f, .100f, .010f}, {.058f, .476f, .084f, .020f}, {.090f, .500f, .036f, .029f}, {.092f, .508f, -.028f, .036f}, {.056f, .502f, -.082f, .044f}, {0, .490f, -.106f, .050f}};
     const int NH = Q == 2 ? 25 : 13;
     auto key = [&](int k) {
@@ -37830,8 +39552,10 @@ static void drawPerson(MB &m, const Skel &s, const Look &L, int lod, const Mood 
   float wide = tee && !L.longS ? .97f : tee ? 1.03f : sleeve;
   Finish pal[C_N];
   pal[C_SKIN] = S(flesh, M_SKIN, .55f);
+  if (!arms) sk.seed += 2.6f;
+  if (kit.only == 4) sk.seed += 1.3f;
   pal[C_TIP] = S(lerp(flesh * vec3{1.10f, 1.02f, 1.0f}, vec3{.62f, .42f, .37f}, .30f * sat(dot(flesh, vec3{.8f, 1.2f, .8f}) - .10f)) * 1.10f, M_SKIN, .3f);
-  for (int q = 0; q < 2; q++) {
+  for (int q = kit.only == 4; q < (kit.only == 3 ? 1 : 2) && arms; q++) {
     const vec3 el = j[q ? J_ELR : J_ELL], ha = j[q ? J_HAR : J_HAL], in = sr * (q ? -1.f : 1.f), a0 = j[q ? J_SHR : J_SHL] - nu * drop + in * tuck;
     sk.rooted = true;
     sk.root = ch + nu * .040f - in * .080f;
@@ -37985,15 +39709,16 @@ static void drawPerson(MB &m, const Skel &s, const Look &L, int lod, const Mood 
     pal[C_HAT] = S(L.hat, M_GARB, .92f, 0, fab_);
     if (L.hatT == 2) pal[C_HAT2] = S(L.hat * .8f, M_GARB, .9f, 0, fab_);
   }
-  {
+  if (crown) {
     const vec3 cf = norm(projPlane(sf, nu));
     drawBust(m, *face, X, frame(cf, nu, sr, j[J_NECK] + nu * (.140f + HEAD_UP) + cf * .004f, L.fem ? .95f : 1), mood, (int)(faceHash(L) & 1023), later);
   }
-  if (L.hatT == 2 && L.capBack)
+  if (!crown) {
+  } else if (L.hatT == 2 && L.capBack)
     stamp(m, *kit.hat, X * frame({-1, 0, 0}, {0, 1, 0}, {0, 0, -1}, {.004f, .008f, 0}), pal);
   else if (L.hatT)
     stamp(m, *kit.hat, L.hatT == 6 ? X * frame(norm(vec3{1, .10f, 0}), norm(vec3{-.10f, 1, 0}), {0, 0, 1}, {-.004f, .009f, 0}) : X, pal);
-  if (Q) {
+  if (Q && crown) {
     m.X = X;
     if (L.glasses) {
       const Mesh &g_ = *kit.glasses;
@@ -38022,6 +39747,8 @@ static void drawPerson(MB &m, const Skel &s, const Look &L, int lod, const Mood 
     }
     m.X = mat4();
   }
+
+  if (!body) return;
 
   // ---- extras
   if (L.wear) {
@@ -47272,7 +48999,7 @@ struct Fx {
       }
     const vec3 water{.90f, .95f, 1.f}, steam{1.f, .985f, .965f};
     for (auto &e : W.emit) {
-      if (len(e.p - s.pos) > 95) continue;
+      if (dot(e.p - s.pos, e.p - s.pos) > 9026 || len(e.p - s.pos) > 95) continue;
       if (e.kind == 0) {  // open hydrant: loose drops around the jet, mist, and the splash on the road
         for (int i = rate(0, 420, dt); i > 0; i--) {
           vec3 v{r.r(-.50f, .50f), r.r(1.2f, 2.6f), r.r(4.4f, 6.1f)};
@@ -47359,11 +49086,13 @@ struct Fx {
     if ((s.flags & SNF_BRAKE) && sp > 2)
       for (int i = rate(12, 30, dt); i > 0; i--) add(s.boardP, s.vel * .2f + r.dir() * .3f, .6f, .05f, .32f, {.72f, .68f, .62f}, .18f, VAPOUR, -.1f, 2);
     size_t n = 0;
+    float drag = 0, slow = 1;  // bits of the same kind lie next to each other
     for (auto &p : ps) {
       p.life -= dt;
       if (p.life <= 0) continue;
       p.v.y -= p.grav * dt;
-      p.v *= expf(-p.drag * dt);
+      if (p.drag != drag) drag = p.drag, slow = expf(-p.drag * dt);
+      p.v *= slow;
       if (p.kind == LEAF) {
         if (p.rot >= 100) {
           ps[n++] = p;
@@ -47479,14 +49208,20 @@ struct Fx {
       }
     }
   }
-  void emitQuads(const View &v) {  // everything translucent, sorted back to front
-    R.parts.clear();
-    qs.clear();
-    vec3 f = norm(v.at - v.eye), rt = norm(cross(f, {0, 1, 0})), up = cross(rt, f);
+  View lens;
+  void emitQuads(const View &v) {  // everything translucent. A helper lays it out while the main thread goes on to the shadows; nothing here may change until R.partsLeft is 0
+    gTeam.wait(R.partsLeft);
     for (const Glow &g : glow) {
       float k = 1 - g.t / g.life;
       R.light(g.p, g.c * (k * (.85f + .15f * sinf(gTime * 31 + g.p.x))), g.r);
     }
+    lens = v;
+    gTeam.send([](void *who, int) { ((Fx *)who)->layQuads(((Fx *)who)->lens); }, this, 0, R.partsLeft);
+  }
+  void layQuads(const View &v) {  // sorted back to front
+    R.parts.clear();
+    qs.clear();
+    vec3 f = norm(v.at - v.eye), rt = norm(cross(f, {0, 1, 0})), up = cross(rt, f);
     for (const Shade &q : shades) {
       const vec3 e = q.c - v.eye;
       const float L = len(e), A = len(q.a), B = len(q.b), ma = 1 + q.rim / A, mb = 1 + q.rim / B;
@@ -47608,6 +49343,11 @@ inline void LotCar::draw(vec3 eye, float zoom) const {
   R.inst(&carArt.helm, X * mTrans(f.helm) * mQuat(qaxis({0, 0, 1}, -f.helmTilt)) * size);
   const unsigned plate = (tint ^ unsigned(int(p.x)) ^ unsigned(int(p.z))) % 4;
   for (const mat4 &M : f.plate) R.inst(&carArt.plate[plate], X * M);
+}
+inline void LotCar::cast() const {
+  mat4 size;
+  size.m[0] = size.m[5] = size.m[10] = .96f;
+  R.inst(&carArt.mids[van ? VK_VAN : VK_SEDAN], mAt(p, yaw) * size);
 }
 // ---- what the game tells the player --------------------------------------------
 // Missions, police and other systems fill this in; the HUD draws it on the radar, the big map and the screen.
@@ -60223,6 +61963,9 @@ void noiseSaw(float throttle, float load);  // guns: every tick while he holds t
 
 // Work that nobody should have to wait for at the first descent.
 void gunsWarm();               // 50_guns: starts helpers, no GL
+void gunsReady();              // and this makes all of them, which takes the GL context and a moment: before the game begins
+void trainReady();             // 32_train: the same for the cars
+void stationAhead();           // 31_station: once a picture while nothing of the next station can be seen yet: makes a part of what will be
 void fxWarm(const View *v);    // 55_fx: the shaders of marks, sprites and dust; with a view the next pictures draw one of each. nullptr: that will do
 }  // namespace under
 // ============================================================================
@@ -60761,9 +62504,25 @@ static float dent(Vehicle &c, int node, vec3 at, vec3 m, float depth, float &ful
   }
   return std::max(0.f, dot(latticeAt(c.s(), c.d, at) - q0, m));
 }
+// The links of every kind of body when nothing is bent: from node to node, and how long they are.
+struct LinkRest {
+  struct R {
+    vec3 r;
+    float l0;
+  };
+  std::vector<R> k[VK_N];
+  LinkRest() {
+    for (int i = 0; i < VK_N; i++)
+      for (auto &e : gLinks.l) {
+        const vec3 r = gHull[i].rest[e.a] - gHull[i].rest[e.b];
+        k[i].push_back({r, len(r)});
+      }
+  }
+};
 // One tick of the lattice: springs to its bent shape, links that carry the blow through the body, yield. kick: the body's own change of speed (body frame),
 // which the loose metal resists.
 static void bendStep(Vehicle &c, vec3 kick, float dt) {
+  static const LinkRest rests;
   const Hull &h = gHull[c.kind];
   vec3 was[LN];
   memcpy(was, c.d, sizeof was);
@@ -60781,10 +62540,18 @@ static void bendStep(Vehicle &c, vec3 kick, float dt) {
     if (l > 22) c.dv[n] *= 22 / l;
     c.d[n] += c.dv[n] * dt;
   }
+  const int links = (int)gLinks.l.size();
+  const LinkRest::R *rest = rests.k[c.kind].data();
+  float as[LN * 9];  // how long each link means to be now
+  for (int i = 0; i < links; i++) {
+    const Links::L &e = gLinks.l[i];
+    as[i] = len(rest[i].r + c.set[e.a] - c.set[e.b]);
+  }
   for (int it = 0; it < 2; it++)
-    for (auto &e : gLinks.l) {
-      vec3 r = h.rest[e.a] - h.rest[e.b], a = r + c.d[e.a] - c.d[e.b], b = r + c.set[e.a] - c.set[e.b];
-      float la = len(a), lb = len(b), l0 = len(r);
+    for (int i = 0; i < links; i++) {
+      const Links::L &e = gLinks.l[i];
+      const vec3 a = rest[i].r + c.d[e.a] - c.d[e.b];
+      const float la = len(a), lb = as[i], l0 = rest[i].l0;
       if (la < 1e-4f) continue;
       float k = e.k, x = la - lb;
       if (la > l0 * 1.08f) {
@@ -65347,7 +67114,7 @@ inline void Garage::draw(const Snap &s, const View &vw) {
   static Hang hang[VEH_MAX + 1];
   const CarArt &A = carArt;
   const vec3 look = norm(vw.at - vw.eye);
-  const float zoom = tanf(vw.fov * .5f) / .55f, night = gEnv.night();
+  const float zoom = tanf(vw.fov * .5f) / .55f * R.coarse(), night = gEnv.night();
   static const mat4 I;
   const std::vector<VehS> &more = farTraffic(s, vw);
   static std::vector<std::pair<float, int>> near;
@@ -65377,6 +67144,7 @@ inline void Garage::draw(const Snap &s, const View &vw) {
                                                       .5f)
                                               : 0;
     if (sp.cls != VC_CAR) {
+      R.show = Renderer::SEEN;  // the car before it has left something else
       drawBike(o, vw, D);
       continue;
     }
@@ -65396,6 +67164,7 @@ inline void Garage::draw(const Snap &s, const View &vw) {
     const bool on = fmodf(s.t * 1.45f + (id & 15) / 16.f, 1.f) < .5f;
     const int L = char_ > .85f ? o.lights & VL_FIRE : o.lights;
     const uint32_t gone = o.broken;
+    R.show = Renderer::EYE;  // what lies flat on the body or inside it throws no shadow of its own
     auto lit = [&](int m, int def = -1) {
       if (A.lit[k][m].n) R.inst(&A.lit[k][m], X, {1, 1, 1, 0}, def);
     };
@@ -65442,6 +67211,7 @@ inline void Garage::draw(const Snap &s, const View &vw) {
     if (k == VK_BUS && L & VL_HEAD && night > .15f && D < 60)
       for (float x : {-3.2f, 1.6f}) R.light(o.p + qrot(o.q, vec3{x, 2.35f, 0}), vec3{.86f, 1, .88f} * (night * 1.3f), 4.2f);
     if (char_ > .85f && Z < 90) {  // a wreck that has burned out
+      R.show = Renderer::SEEN;
       for (int i = -1; i < VP_N; i++) {
         const GpuMesh &h = i < 0 ? A.husk[k].body : A.husk[k].part[i];
         if (h.n && (i < 0 || !(gone >> i & 1))) R.inst(&h, i >= 0 && o.loose >> i & 1 ? X * hg.pose(o, i) : X, {1, 1, 1, 0}, row);
@@ -65462,6 +67232,7 @@ inline void Garage::draw(const Snap &s, const View &vw) {
       if (k == VK_MUSCLE && lv == (o.col.x + o.col.y + o.col.z < 1.2f)) sc = vec3{.9f, .9f, .9f} - sc;
       R.inst(sign, X, {sc.x, sc.y, sc.z, 1}, row);
     }
+    R.show = Renderer::SEEN;
     if (Z > 140) {
       R.inst(&A.far[k], X, tint);
       continue;
@@ -65476,6 +67247,11 @@ inline void Garage::draw(const Snap &s, const View &vw) {
       R.inst(&A.mids[k], X, tint, row);
       continue;
     }
+    // Farther from the player the shadow of the plain version will do, in one draw with the wheels; beyond fifty metres nobody misses a door in it.
+    const bool plain = A.mids[k].n, whole = !apart && !(gone >> VP_WHEEL_FL & 15);
+    const int one = !plain ? 0 : whole ? Renderer::SUN1 | Renderer::SUN2 : Renderer::SUN2, solid = Renderer::SEEN & ~one;
+    if ((R.show = one)) R.inst(&A.mids[k], X, tint, row);
+    R.show = solid;
     const bool rearInLid = Hang::hatch(k) || k == VK_VAN;
     const int swung = fabsf(o.door) > .01f ? (o.door * driverSide(k) < 0 ? VP_DOOR_FL : VP_DOOR_FR) : -1;  // door: above 0 the driver's, below it the other
     auto place = [&](int i) {
@@ -65503,6 +67279,7 @@ inline void Garage::draw(const Snap &s, const View &vw) {
       if (l == 0 && A.guts[k].n && ((gone | o.loose) >> VP_HOOD & 1 || (gone | o.loose) >> VP_TRUNK & 1 || !lampL || !lampR)) R.inst(&A.guts[k], X, tint, row);
     }
     // glass: whole, cracked or knocked out; a door takes its window along
+    R.show = Renderer::EYE;
     if (!apart && !((gone | o.loose) & PANES && l == 0)) {
       if (g.glass.n) R.inst(&g.glass, X, {1, 1, 1, 0}, row);
     } else {
@@ -65523,6 +67300,7 @@ inline void Garage::draw(const Snap &s, const View &vw) {
     const float spd = len(hg.v);
     for (int i = 0; i < 4; i++) {
       if (gone >> (VP_WHEEL_FL + i) & 1) continue;
+      R.show = solid;
       vec3 h = CarArt::hub(k, i, o.susp[i]);
       float camber = 0, toe = i < 2 ? -o.steer : 0;
       if (dn) {
@@ -65542,6 +67320,7 @@ inline void Garage::draw(const Snap &s, const View &vw) {
              X * mTrans(h) *
                  mQuat(qmul(qmul(qaxis({0, 1, 0}, toe), qaxis({1, 0, 0}, camber)),
                             qmul(qaxis({0, 0, 1}, -(i < 2 ? o.spinF : o.spinR)), i & 1 ? quat() : qaxis({0, 1, 0}, PI)))));
+      R.show = Renderer::EYE;
       if (A.stop[k][i > 1].n && Z < 18) {  // calipers sit towards the middle of the car on either side
         const float fl = (i < 2) == ((i & 1) == 1) ? 0 : PI;
         R.inst(&A.stop[k][i > 1], X * mTrans(h) * mQuat(qmul(qmul(qaxis({0, 1, 0}, toe), qaxis({1, 0, 0}, camber)), qmul(i & 1 ? quat() : qaxis({0, 1, 0}, PI), qaxis({0, 0, 1}, fl)))));
@@ -65574,7 +67353,13 @@ inline void Garage::draw(const Snap &s, const View &vw) {
       } else if (len(hd - vw.eye) < .5f) {
       } else if (me || (Z < 13 && crews < 3)) {
         crews++;
-        drawPerson(cm, driverSkel(o), CarArt::crewLook(o.gen, o.driver), me || Z < 7 ? 0 : 1);
+        const int pale = R.thin;  // whoever sits in it stays solid when the car gives way to the lens
+        R.thin = 0;
+        const Skel sk = driverSkel(o);
+        const Look who = CarArt::crewLook(o.gen, o.driver);
+        const MB all(const_cast<Mesh *>(gShelf.world));
+        if (!gLend || !gLend(all, sk, who, me || Z < 7 ? 0 : 1, Mood())) drawPerson(cm, sk, who, me || Z < 7 ? 0 : 1);
+        R.thin = pale;
       } else
         R.inst(&A.sitter[0][o.driver == DR_COP ? CarArt::CREW - 1 : id % (CarArt::CREW - 1)], in({sp.seat.x, std::min(sp.seat.y, f.roofY - .71f), sp.seat.z}));
       if (k == VK_POLICE && id >> 5 & 1) R.inst(&A.sitter[1][CarArt::CREW - 1], in({sp.seat.x, sp.seat.y, -sp.seat.z}));
@@ -65589,6 +67374,7 @@ inline void Garage::draw(const Snap &s, const View &vw) {
     }
   }
   R.thin = 0;
+  R.show = Renderer::SEEN;
   if (!crew.i.empty()) {
     carArt.crew.upload(crew, true);
     R.inst(&carArt.crew, I);
@@ -67578,88 +69364,249 @@ static void pigeon(MB &b, const BirdS &q, int i, bool fine) {
 }
 
 static void lawHit(int i, vec3 at, vec3 dv, float dmg);  // an officer or gangster is struck: see the police module
-// Only nearby pedestrians need fitted clothes. Build their meshes concurrently,
-// retaining the original draw order, and leave all GL and effects on the main thread.
-struct CrowdMeshes {
-  static constexpr int limit = 30;  // the existing cap for the first two levels of detail
-  struct Part {
-    Mesh mesh;
+// Everybody in the city, and the birds: the main thread says who stands where, helpers bend the bodies. Each person near enough to matter is a part of his own, small ones share
+// one. A part is drawn, packed into gHerd in the form the GPU reads and compared with the same people a picture ago; when the last one is done their triangles are put behind each
+// other, in the order in which they were given out. The camera and every shadow map then only draw the parts they can see. All GL and all effects stay on the main thread.
+struct Cast {
+  struct Item {
+    void (*draw)(MB &, const Item &);
+    uint32_t who;  // the same for the same thing in the next picture
+    vec3 at;
+    int lod;
     Skel sk;
+    Look own;
     const Look *look;
     Mood mood;
     Outfit kit;
-    mat4 fixed;
-    Finish finish;
-    void build() {
-      mesh.clear();
-      if (kit.lod < 2 && kit.nearHead) {
-        mesh.v.reserve(32768);
-        mesh.i.reserve(3 * 49152);
+    NpcS n;
+    const Snap *s;  // null: his hands are empty
+    bool fine;
+    uint32_t first, count, wasN;
+    const GVtx *was;
+  };
+  struct Part {
+    Mesh mesh;
+    Cooked out;
+    MeshUpload up{};
+    std::vector<Item> item;
+    int n = 0, load = 0;
+    uint32_t base = 0, at[FM_N] = {};  // where its vertices begin in gHerd; how much farther back the triangles of a family lie there than here
+    bool outside = false;              // there was no room left in gHerd: they are still in out
+  };
+  struct Was {
+    uint32_t who, n;
+    vec3 at;
+    const GVtx *v;
+  };
+  static const int PARTS = 256;
+  Part part[PARTS], rest;  // rest: what the main thread has drawn itself
+  Renderer::Trail trail;   // and how that has moved
+  std::vector<Was> was;
+  Mesh *world = nullptr;
+  int n = 0, cur = -1, left = 0;
+  size_t restN = 0, restAt = 0;  // where the rest was a picture ago
+  unsigned drawn = 0;            // the number of that picture
+  bool on = false, tracks = true;
+  std::atomic<size_t> fill{0};  // vertices given away in gHerd
+  std::atomic<int> open{0};  // parts that are not packed yet, and one for the main thread while it still gives some out
+
+  void begin(Mesh *m);
+  // Room for one more thing that takes about so many microseconds. Fill it in, then call done().
+  Item *add(uint32_t who, vec3 at, int load) {
+    if (cur < 0) {
+      if (n == PARTS) return nullptr;
+      cur = n++;
+    }
+    Part &p = part[cur];
+    if (p.n == (int)p.item.size()) p.item.emplace_back();
+    Item &o = p.item[p.n++];
+    p.load += load;
+    o.who = who, o.at = at, o.s = nullptr, o.was = nullptr, o.wasN = 0;
+    float best = 4;
+    for (const Was &w : was)
+      if (w.who == who)
+        if (const float d = len2(w.at - at); d < best) best = d, o.was = w.v, o.wasN = w.n;
+    return &o;
+  }
+  void done() {
+    if (cur >= 0 && part[cur].load >= 60) post();
+  }
+  void post() {
+    if (cur < 0) return;
+    open.fetch_add(1);
+    gTeam.send(bent, this, cur, left);
+    cur = -1;
+  }
+  // A person with whatever he carries: n and s, or null. keeps: L stays where it is until the picture is done.
+  void person(const Skel &sk, const Look &L, bool keeps, uint32_t who, int lod, const Mood &mood, const NpcS *load = nullptr, const Snap *s = nullptr, bool fine = false) {
+    Outfit kit = outfitFor(sk, L, lod);
+    const bool split = kit.lod < 2 && kit.detail == 2;  // the finest take longest: five can work on one
+    if (kit.face == &gShelf.scratch.b || n + 6 > PARTS) {  // a face that is only good until the next one asks for one
+      MB b(world);
+      drawPerson(b, sk, L, lod, mood, &kit);
+      if (load) carry(b, *load, L, sk, *s, fine);
+      return;
+    }
+    if (kit.face && kit.face->cached) {  // the stiff part of the head is a mesh of its own, placed as drawPerson would
+      const vec3 rise = norm(sk.j[J_NECK] - sk.j[J_CHEST]) * HEAD_UP, hd = sk.j[J_HEAD] + rise, fw = norm(sk.j[J_LOOK] + rise - hd), hu = norm(projPlane(norm(hd - sk.j[J_NECK]), fw));
+      placeHead(*kit.face, frame(fw, hu, cross(fw, hu), hd, L.fem ? .95f : 1));
+    }
+    if (kit.lod < 2) post();
+    for (kit.only = split; kit.only < 6; kit.only += split ? 1 : 6) {
+      Item *o = add((who ^ (uint32_t)kit.lod << 28) + (uint32_t)kit.only * 0x9e3779b9u, sk.j[J_PELVIS], (kit.lod ? kit.lod == 1 ? 100 : 12 : 400) + (load ? 8 : 0));
+      if (!keeps) o->own = L;
+      o->look = keeps ? &L : nullptr;
+      o->sk = sk, o->lod = kit.lod, o->mood = mood, o->kit = kit, o->fine = fine;
+      if (load && kit.only < 2) o->n = *load, o->s = s;
+      o->draw = [](MB &b, const Item &q) {
+        mat4 head;
+        const Look &l = q.look ? *q.look : q.own;
+        drawPerson(b, q.sk, l, q.lod, q.mood, &q.kit, &head);
+        if (q.s) carry(b, q.n, l, q.sk, *q.s, q.fine);
+      };
+      done();
+    }
+  }
+  void bend(Part &p) {
+    p.mesh.clear();
+    MB b(&p.mesh);
+    for (int q = 0; q < p.n; q++) {
+      Item &o = p.item[q];
+      o.first = (uint32_t)p.mesh.v.size();
+      b.st = {};
+      b.X = mat4();
+      o.draw(b, o);
+      o.count = (uint32_t)p.mesh.v.size() - o.first;
+    }
+    const GVtx *v = pack(p, p.mesh);
+    if (p.n > 1) pieces(p.out, p.up, v);
+    if (tracks && !p.outside)
+      for (int q = 0; q < p.n; q++) {
+        const Item &o = p.item[q];
+        stride(v + o.first, o.count, o.was, o.wasN, &gHerd.go[((size_t)p.base + o.first) * 4]);
       }
-      MB out(&mesh);
-      out.st.rough = -1;  // leave the previous finish in effect if no accessory selects one
-      drawPerson(out, sk, *look, kit.lod, mood, &kit, &fixed);
-      finish = out.st;
+  }
+  const GVtx *pack(Part &p, const Mesh &m) {
+    const size_t nv = m.v.size(), at = fill.fetch_add(nv);
+    p.outside = at + nv > gHerd.v.size();
+    p.base = (uint32_t)at;
+    GVtx *to = p.outside ? nullptr : gHerd.v.data() + at;
+    p.up = brew(m, p.out, 0, to);
+    return to ? to : p.out.v.data();
+  }
+  // How far each corner of a thing has come. The same person at the same distance has the same corners in the same order; where something in the middle has come or gone, both
+  // ends still match.
+  static void stride(const GVtx *a, size_t na, const GVtx *b, size_t nb, int16_t *go) {
+    if (!b || !nb) {
+      if (na) memset(go, 0, na * 8);
+      return;
     }
-    void append(MB &b) const {
-      if (kit.lod < 2 && kit.face->cached) placeHead(*kit.face, fixed);
-      auto &d = *b.out;
-      const uint32_t base = (uint32_t)d.v.size();
-      d.v.insert(d.v.end(), mesh.v.begin(), mesh.v.end());
-      size_t at = d.i.size();
-      d.i.resize(at + mesh.i.size());
-      for (uint32_t i : mesh.i) d.i[at++] = base + i;
-      if (finish.rough >= 0) b.st = finish;
+    auto put = [](const GVtx &x, const GVtx &y, int16_t *o) {
+      const vec3 d = x.p - y.p;
+      o[0] = (int16_t)(clampf(d.x, -GO_MOST, GO_MOST) * GO_UNIT), o[1] = (int16_t)(clampf(d.y, -GO_MOST, GO_MOST) * GO_UNIT), o[2] = (int16_t)(clampf(d.z, -GO_MOST, GO_MOST) * GO_UNIT), o[3] = 0;
+    };
+    if (na == nb) {
+      for (size_t i = 0; i < na; i++) put(a[i], b[i], go + i * 4);
+      return;
     }
-  } part[limit];
-  std::mutex guard;
-  std::condition_variable changed;
-  std::vector<std::thread> crew;
-  int next = 0, end = 0, left = 0;
-  bool stop = false;
-  void work(std::unique_lock<std::mutex> &lock) {
-    while (next < end) {
-      Part &p = part[next++];
-      lock.unlock();
-      p.build();
-      lock.lock();
-      if (--left == 0) changed.notify_all();
+    auto fits = [](const GVtx &x, const GVtx &y) { return x.m[0] == y.m[0] && fabsf(x.uv.x - y.uv.x) < .03f && fabsf(x.uv.y - y.uv.y) < .03f && len2(x.p - y.p) < .3f; };
+    const size_t most = std::min(na, nb);
+    size_t i = 0, j = 0;
+    while (i < most && fits(a[i], b[i])) put(a[i], b[i], go + i * 4), i++;
+    while (j < most - i && fits(a[na - 1 - j], b[nb - 1 - j])) put(a[na - 1 - j], b[nb - 1 - j], go + (na - 1 - j) * 4), j++;
+    memset(go + i * 4, 0, (na - i - j) * 8);
+  }
+  static void bent(void *who, int k) {
+    Cast &c = *(Cast *)who;
+    if (k < 0) {
+      const GVtx *v = c.pack(c.rest, *c.world);
+      pieces(c.rest.out, c.rest.up, v);
+      if (c.tracks && !c.rest.outside) {
+        Renderer::follow(v, c.rest.up.nv, gHerd.last.data() + c.restAt, c.restN, c.trail);
+        if (c.rest.up.nv) memcpy(&gHerd.go[(size_t)c.rest.base * 4], c.trail.go.data(), c.rest.up.nv * 8);
+      }
+    } else
+      c.bend(c.part[k]);
+    if (c.open.fetch_sub(1) == 1) c.lay();
+  }
+  void lay() {  // on whichever thread was the last: every part gets its place, those of one family side by side
+    Herd &h = gHerd;
+    const size_t nv = fill;
+    size_t ni = 0;
+    if (nv > h.v.size()) {  // more than there was room for: those outside come in now, and stand still for this picture
+      h.v.resize(nv + nv / 4), h.go.resize(h.v.size() * 4);
+      for (int k = 0; k <= n; k++)
+        if (const Part &p = k < n ? part[k] : rest; p.outside && p.up.nv) memcpy(&h.v[p.base], p.out.v.data(), p.up.nv * sizeof(GVtx)), memset(&h.go[(size_t)p.base * 4], 0, p.up.nv * 8);
+    }
+    h.ch.clear();
+    for (int f = 0; f < FM_N; f++)
+      for (int k = 0; k <= n; k++) {
+        Part &p = k < n ? part[k] : rest;
+        for (Chunk c : p.out.ch)
+          if (c.fam == f) {
+            p.at[f] = (uint32_t)ni - c.first[0];
+            for (uint32_t &x : c.first) x = (uint32_t)ni;
+            ni += c.n[0];
+            h.ch.push_back(c);
+          }
+      }
+    if (h.i.size() < ni) h.i = std::vector<uint32_t>(ni + 131072);
+    h.nv = nv, h.ni = ni;
+    for (int k = 0; k <= n; k += 4) gTeam.send(copy, this, k, left);
+  }
+  static void copy(void *who, int k0) {
+    Cast &c = *(Cast *)who;
+    Herd &h = gHerd;
+    for (int k = k0; k < k0 + 4 && k <= c.n; k++) {
+      const Part &p = k < c.n ? c.part[k] : c.rest;
+      for (const Chunk &q : p.out.ch) {
+        const uint32_t *from = p.up.indices + q.first[0];
+        uint32_t *to = &h.i[p.at[q.fam] + q.first[0]];
+        const uint32_t many = q.n[0], base = p.base;
+        for (uint32_t x = 0; x < many; x++) to[x] = from[x] + base;
+      }
     }
   }
-  CrowdMeshes() {
-    const unsigned cores = std::thread::hardware_concurrency();
-    int n = cores >= 8 ? 3 : cores >= 6 ? 2 : cores >= 4 ? 1 : 0;
-    crew.reserve(n);
-    for (int i = 0; i < n; i++) try {
-      crew.emplace_back([this] {
-        std::unique_lock<std::mutex> lock(guard);
-        for (;;) {
-          changed.wait(lock, [&] { return stop || next < end; });
-          if (stop) return;
-          work(lock);
-        }
-      });
-    } catch (const std::system_error &) {
-      break;  // the render thread can take all the remaining work
-    }
-  }
-  void build(int n) {
-    std::unique_lock<std::mutex> lock(guard);
-    next = 0;
-    end = left = n;
-    changed.notify_all();
-    work(lock);
-    changed.wait(lock, [&] { return left == 0; });
-  }
-  ~CrowdMeshes() {
-    {
-      std::lock_guard<std::mutex> lock(guard);
-      stop = true;
-    }
-    changed.notify_all();
-    for (auto &t : crew) t.join();
-  }
+  void close();
 };
+static Cast gCast;
+void Cast::begin(Mesh *m) {
+  gTeam.wait(left);  // never two pictures at a time
+  was.clear();
+  Herd &h = gHerd;
+  h.v.swap(h.last);
+  const bool next = R.pictures == drawn + 1;  // nobody else has used the herd meanwhile
+  drawn = R.pictures;
+  for (int k = 0; k < n; k++) {
+    Part &p = part[k];
+    if (next)
+      for (int q = 0; q < p.n; q++) was.push_back({p.item[q].who, p.item[q].count, p.item[q].at, h.last.data() + p.base + p.item[q].first});
+    p.n = p.load = 0;
+  }
+  restN = next ? rest.up.nv : 0, restAt = rest.base;
+  n = 0, cur = -1, fill = 0;
+  if (const size_t room = std::max<size_t>(h.last.size(), 131072); h.v.size() < room) h.v = std::vector<GVtx>(room);
+  if (h.go.size() < h.v.size() * 4) h.go = std::vector<int16_t>(h.v.size() * 4);
+  world = m;
+  tracks = !R.multi;
+  open = 1;
+  on = true;
+  gLend = [](const MB &b, const Skel &s, const Look &L, int lod, const Mood &mood) {
+    if (b.out != gCast.world) return false;
+    gCast.person(s, L, false, faceHash(L) & 0xfffffff, lod, mood);
+    return true;
+  };
+}
+void Cast::close() {  // everybody has been given out; what lies in the mesh itself comes last
+  post();
+  on = false;
+  gLend = nullptr;
+  open.fetch_add(1);
+  gTeam.send(bent, this, -1, left);
+  if (open.fetch_sub(1) == 1) lay();
+  gHerd.join = [] { gTeam.wait(gCast.left); };
+  R.movers();
+}
 
 struct Life {
   enum Mode {
@@ -70776,7 +72723,7 @@ struct Life {
   // Everybody in view, from a snapshot. The nearest get every detail; how near counts by their size on the screen.
   void draw(MB &b, const Snap &s, const View &v) {
     const vec3 f = norm(v.at - v.eye), rt = norm(cross(f, vec3{0, 1, 0})), up = cross(rt, f);
-    const float ty = tanf(v.fov * .5f), tx = ty * R.W / std::max(1, R.H), zoom = ty / tanf(.5f);
+    const float ty = tanf(v.fov * .5f), tx = ty * R.W / std::max(1, R.H), zoom = ty / tanf(.5f) * R.coarse();
     struct D {
       float d;
       int i;
@@ -70792,31 +72739,21 @@ struct Life {
       q[n++] = {L * zoom, i};
     }
     std::sort(q, q + n, [](const D &a, const D &c) { return a.d < c.d; });
-    static CrowdMeshes team;
-    int count = 0;
-    if (!team.crew.empty() && gShelf.world == b.out && n > 1 && q[1].d < 25) {
-      while (count < std::min(n, CrowdMeshes::limit) && q[count].d < 25) {
-        const NpcS &o = s.npc[q[count].i];
-        auto &p = team.part[count];
-        p.look = &gWardrobe[o.look];
-        p.sk = personSkel(o, *p.look, s);
-        p.mood = moodOf(o);
-        p.kit = outfitFor(p.sk, *p.look, q[count].d < 8.5f && count < 7 ? 0 : 1);
-        ++count;
-        if (p.kit.face == &gShelf.scratch.b) break;  // the next request can replace this one
-      }
-      team.build(count);
-    }
+    // Those behind his back may be in the picture a moment from now: a few of them each time. After a sharp turn the helpers make several heads at once.
+    for (int i = gShelf.clock & 7; i < NPC_N; i += 8)
+      if (const NpcS &o = s.npc[i]; o.id >= 0 && len(o.p - v.eye) < 42) expectFace(gWardrobe[o.look], 0);
+    for (int k = 1; k < n && q[k].d < 25; k++) expectFace(gWardrobe[s.npc[q[k].i].look], 0, 99);
+    const bool lent = gCast.on && b.out == gCast.world;
     for (int k = 0; k < n; k++) {
       const NpcS &o = s.npc[q[k].i];
       const Look &l = gWardrobe[o.look];
-      int lod = q[k].d < 8.5f && k < 7 ? 0 : q[k].d < 25 && k < CrowdMeshes::limit ? 1 : 2;
-      Skel sk = k < count ? team.part[k].sk : personSkel(o, l, s);
-      if (k < count) team.part[k].append(b);
+      const int lod = q[k].d < 8.5f && k < 7 ? 0 : q[k].d < 25 && k < 30 ? 1 : 2;
+      const Skel sk = personSkel(o, l, s);
+      const bool hands = q[k].d < 60 && (o.hold || o.kit);
+      if (lent) gCast.person(sk, l, true, 0x1000000u | (uint16_t)o.id, lod, moodOf(o), hands ? &o : nullptr, &s, lod == 0);
       else drawPerson(b, sk, l, lod, moodOf(o));
-      if (lod > 1 && q[k].d < 40) expectFace(l, 0);
       fx.feet(sk, len(o.p - v.eye));
-      if (q[k].d < 60 && (o.hold || o.kit)) carry(b, o, l, sk, s, lod == 0);
+      if (hands && !lent) carry(b, o, l, sk, s, lod == 0);
     }
     for (const FarS &o : s.far) {
       if (o.link < 0) continue;
@@ -70836,17 +72773,39 @@ struct Life {
       k.petYaw = k.yaw;
       k.petPh = o.s * 7.6f;
       Skel sk = personSkel(k, w, s);
-      if (L * zoom < 58)
-        drawPerson(b, sk, w, 2), fx.feet(sk, L);
-      else
-        drawFar(b, sk, w);
-      if (k.kit && L * zoom < 80) carry(b, k, w, sk, s, false);
+      const bool close_ = L * zoom < 58, hands = k.kit && L * zoom < 80;
+      if (close_) fx.feet(sk, L);
+      const uint32_t who = 0x2000000u | (uint16_t)o.id;
+      if (lent && close_) {
+        gCast.person(sk, w, true, who, 2, Mood(), hands ? &k : nullptr, &s, false);
+        continue;
+      }
+      if (Cast::Item *t = lent ? gCast.add(who, k.p, 6) : nullptr) {
+        t->sk = sk, t->look = &w;
+        if (hands) t->n = k, t->s = &s;
+        t->draw = [](MB &m, const Cast::Item &q) {
+          drawFar(m, q.sk, *q.look);
+          if (q.s) carry(m, q.n, *q.look, q.sk, *q.s, false);
+        };
+        gCast.done();
+        continue;
+      }
+      if (close_) drawPerson(b, sk, w, 2);
+      else drawFar(b, sk, w);
+      if (hands) carry(b, k, w, sk, s, false);
     }
     for (int i = 0; i < BIRD_N; i++) {
       const BirdS &o = s.bird[i];
       vec3 d = o.p - v.eye;
       float L = len(d);
-      if (L < 55 && dot(d, f) > -1) pigeon(b, o, i, L * zoom < 12);
+      if (L >= 55 || dot(d, f) <= -1) continue;
+      const bool fine = L * zoom < 12;
+      if (Cast::Item *t = lent ? gCast.add(0x3000000u | (uint32_t)i, o.p, fine ? 12 : 4) : nullptr) {
+        t->lod = i, t->s = &s, t->fine = fine;
+        t->draw = [](MB &m, const Cast::Item &q) { pigeon(m, q.s->bird[q.lod], q.lod, q.fine); };
+        gCast.done();
+      } else
+        pigeon(b, o, i, fine);
     }
   }
 };
@@ -70980,6 +72939,9 @@ struct Traffic {
   float px_[32] = {};
   vec3 pp[32], pd[32];
   int pn = 0;
+  alignas(16) float wayX[32] = {}, wayZ[32] = {};  // the same points as pp, for nearest(), and the box around them
+  float lowX = 0, highX = 0, lowZ = 0, highZ = 0;
+  bool straight = false;  // the way bends nowhere, so how far to the right of it something is needs no nearest point
   std::vector<int> cand;
 
   void init();
@@ -71029,6 +72991,7 @@ struct Traffic {
   Hit probe(const Agent &a, float lat, float margin);
   float junction(Agent &a, float &hold);
   void gather_(const Agent &a, float reach);
+  int nearest(float x, float z, float &best) const;
   bool change(int i, int to, float gain);
   void promote(vec3 c);
   void sync(int i, float dt);
@@ -78515,7 +80478,7 @@ void Police::draw(MB &b, const Snap &s, const View &v) {
   const float night = gEnv.night();
   int crowd = 0;
   for (int i = NPC_N; i < NPC_ALL; i++) crowd += s.npc[i].id >= 0 && len(s.npc[i].p - v.eye) < 22;
-  const float coarse = 1 + .12f * std::max(0, crowd - 5);  // a dozen men around him need not all be drawn in full detail
+  const float coarse = R.coarse() + .12f * std::max(0, crowd - 5);  // a dozen men around him need not all be drawn in full detail
   for (int i = NPC_N; i < NPC_ALL; i++) {
     const NpcS &n = s.npc[i];
     if (n.id < 0) continue;
@@ -82693,6 +84656,12 @@ inline void Traffic::parked(vec3 c) {
   const vec3 q = c + flat(hero.v) * .5f;
   static std::vector<std::pair<float, int>> o;
   o.clear();
+  struct Fast {
+    vec3 p, on;
+  } fast[VEH_MAX];  // what drives freely: where it is and how far it gets in a moment
+  int fasts = 0;
+  for (auto &v : cars.v)
+    if (v.on && v.mode == VM_SIM && v.id != hero.veh && dot(v.v, v.v) > 9) fast[fasts++] = {v.p, v.v * .4f};
   for (int i : near_) {
     Spot &k = spot[i];
     if (k.car >= 0) {
@@ -82714,8 +84683,7 @@ inline void Traffic::parked(vec3 c) {
     } else if (gTime - k.gone < 900)
       continue;
     float d = len(flat(k.p - q));
-    for (auto &v : cars.v)
-      if (v.on && v.mode == VM_SIM && v.id != hero.veh && dot(v.v, v.v) > 9) d = std::min(d, len(flat(k.p - v.p - v.v * .4f)) + 8);
+    for (int f = 0; f < fasts; f++) d = std::min(d, len(flat(k.p - fast[f].p - fast[f].on)) + 8);
     if (k.car >= 0) d *= .85f;
     if (d < 70 || k.car >= 0) o.push_back({d, i});
   }
@@ -82832,6 +84800,17 @@ inline void Traffic::extend(Agent &a, int from) {
 // Whatever lies near the next `reach` metres of the way.
 inline void Traffic::gather_(const Agent &a, float reach) {
   cand.clear();
+  lowX = lowZ = INF, highX = highZ = -INF;
+  for (int j = 0; j < pn; j++) {
+    wayX[j] = pp[j].x, wayZ[j] = pp[j].z;
+    lowX = std::min(lowX, pp[j].x), highX = std::max(highX, pp[j].x), lowZ = std::min(lowZ, pp[j].z), highZ = std::max(highZ, pp[j].z);
+  }
+  for (int j = pn; j & 3; j++) wayX[j] = wayZ[j] = 1e15f;
+  straight = true;
+  for (int j = 1; j < pn && straight; j++) {
+    const vec3 e = pp[j] - pp[0];
+    straight = fabsf(pd[j].x - pd[0].x) < 1e-3f && fabsf(pd[j].z - pd[0].z) < 1e-3f && fabsf(-e.x * pd[0].z + e.z * pd[0].x) < .03f;
+  }
   const vec3 m = pp[pn / 2];
   const float R = reach * .5f + 9;
   const int x0 = (int)floorf((m.x - R) / 20), x1 = (int)floorf((m.x + R) / 20), z0 = (int)floorf((m.z - R) / 20), z1 = (int)floorf((m.z + R) / 20);
@@ -82839,9 +84818,10 @@ inline void Traffic::gather_(const Agent &a, float reach) {
     for (int z = z0; z <= z1; z++)
       for (int i = cell[(x & 31) * 32 + (z & 31)]; i >= 0; i = ob[i].next) {
         const Ob &o = ob[i];
-        if (o.who < 1000 && ag[o.who].gen == a.gen) continue;
         vec3 d = o.p - m;
-        if (d.x * d.x + d.z * d.z < (R + o.hx) * (R + o.hx) && fabsf(d.y) < 9) cand.push_back(i);
+        if (!(d.x * d.x + d.z * d.z < (R + o.hx) * (R + o.hx) && fabsf(d.y) < 9)) continue;
+        if (o.who < 1000 && ag[o.who].gen == a.gen) continue;
+        cand.push_back(i);
       }
 }
 static inline float slope(const Traffic::Agent &a) {
@@ -82850,6 +84830,34 @@ static inline float slope(const Traffic::Agent &a) {
 static inline float swing(const Traffic::Agent &a) {
   return 3 + 1.5f * (VEH[a.kind].axF - VEH[a.kind].axR);
 }  // clear road needed in front to get round something
+// The point of the way that is nearest to x, z (the first, when two are equally near), and the square of the distance.
+inline int Traffic::nearest(float x, float z, float &best) const {
+#if defined(__SSE2__) && !defined(__FMA__)
+  alignas(16) float d[32];
+  const __m128 ox = _mm_set1_ps(x), oz = _mm_set1_ps(z);
+  __m128 low = _mm_set1_ps(INF);
+  for (int j = 0; j < pn; j += 4) {
+    const __m128 a = _mm_sub_ps(ox, _mm_load_ps(wayX + j)), b = _mm_sub_ps(oz, _mm_load_ps(wayZ + j)), q = _mm_add_ps(_mm_mul_ps(a, a), _mm_mul_ps(b, b));
+    _mm_store_ps(d + j, q);
+    low = _mm_min_ps(low, q);
+  }
+  low = _mm_min_ps(low, _mm_movehl_ps(low, low));
+  low = _mm_min_ss(low, _mm_shuffle_ps(low, low, 1));
+  best = _mm_cvtss_f32(low);
+  if (!(best < INF)) return 0;
+  low = _mm_shuffle_ps(low, low, 0);
+  for (int j = 0;; j += 4)
+    if (const int k = _mm_movemask_ps(_mm_cmpeq_ps(low, _mm_load_ps(d + j)))) return j + (k & 1 ? 0 : k & 2 ? 1 : k & 4 ? 2 : 3);
+#else
+  int b = 0;
+  best = INF;
+  for (int j = 0; j < pn; j++) {
+    const float a = x - wayX[j], c = z - wayZ[j], d = a * a + c * c;
+    if (d < best) best = d, b = j;
+  }
+  return b;
+#endif
+}
 // How far the way is clear if the driver moves over to `lat`, measured from the front bumper.
 inline Traffic::Hit Traffic::probe(const Agent &a, float lat, float margin) {
   const VehSpec &sp = VEH[a.kind];
@@ -82859,17 +84867,24 @@ inline Traffic::Hit Traffic::probe(const Agent &a, float lat, float margin) {
   auto side = [&](float x) {
     return a.lat + (lat - a.lat) * std::max(0.f, std::min(1 - expf(-rate * (x - a.v * .18f)), (x - .3f) * turn));
   };  // side: where move() will have brought the car after x metres
+  const float sideL = std::min(a.lat, lat) - .01f, sideR = std::max(a.lat, lat) + .01f;  // it never leaves these
   for (int i : cand) {
     const Ob &o = ob[i];
+    const float big = o.hx + hw + fabsf(lat) + 3.5f, out = big + .01f;
+    if (o.p.x < lowX - out || o.p.x > highX + out || o.p.z < lowZ - out || o.p.z > highZ + out) continue;
     const bool walks = o.who >= 2000;
-    const int n = walks ? 2 : std::max(1, std::min(5, (int)(o.hx / o.hz + .6f)));
-    const float big = o.hx + hw + fabsf(lat) + 3.5f;
-    bool close = false;
-    for (int j = 0; j < pn && !close; j++) {
-      const float x = o.p.x - pp[j].x, z = o.p.z - pp[j].z;
-      close = x * x + z * z < big * big;
+    if (straight) {  // most stand at the kerb: every circle of theirs is too far to the side, with room for the .03 above and for rounding
+      const float sx = -pd[0].z, sz = pd[0].x, mid = (o.p.x - pp[0].x) * sx + (o.p.z - pp[0].z) * sz, far_ = hw + margin + .12f;
+      const float fx = fabsf(o.f.x * sx + o.f.z * sz), fz = fabsf(-o.f.z * sx + o.f.x * sz);
+      const float step_ = walks ? (o.v.x * sx + o.v.z * sz) * 4.f : 0;  // walkers: five steps of .8 s
+      const float wide = o.hz + far_ + (walks ? margin + .22f : fabsf(o.hx - o.hz) * fx);
+      const float tip = walks ? 0 : .06f + far_ + fabsf(o.hx - .06f) * fx + fabsf(o.hz - .06f) * fz, room = std::max(wide, tip);
+      if (mid + std::min(0.f, step_) > sideR + room || mid + std::max(0.f, step_) < sideL - room) continue;
     }
-    if (!close) continue;
+    float mid2;
+    const int mid1 = nearest(o.p.x, o.p.z, mid2);
+    if (!(mid2 < big * big)) continue;
+    const int n = walks ? 2 : std::max(1, std::min(5, (int)(o.hx / o.hz + .6f)));
     const vec3 rt{-o.f.z, 0, o.f.x};
     for (int k = 0; k < n + (n > 1 ? 4 : 0); k++) {  // a box as a row of circles and its four corners
       const bool tip = k >= n;
@@ -82878,17 +84893,15 @@ inline Traffic::Hit Traffic::probe(const Agent &a, float lat, float margin) {
                : tip    ? o.p + o.f * ((k & 1 ? 1.f : -1.f) * (o.hx - r)) + rt * ((k - n < 2 ? 1.f : -1.f) * (o.hz - r))
                : n == 1 ? o.p
                         : o.p + o.f * ((o.hx - o.hz) * (2.f * k / (n - 1) - 1));
-      int b = 0;
-      float bd = INF;
-      for (int j = 0; j < pn; j++) {
-        float x = c.x - pp[j].x, z = c.z - pp[j].z, d = x * x + z * z;
-        if (d < bd) bd = d, b = j;
-      }
+      float bd;
+      const int b = !k && (walks || n == 1) ? mid1 : nearest(c.x, c.z, bd);
       vec3 e = c - pp[b];
       if (fabsf(e.y) > 2.6f) continue;
       const float x = b * px_[1] + dot(e, pd[b]);
       if (x < nose - .4f || (b == pn - 1 && x > b * px_[1] + 1.5f)) continue;
-      const float z = -e.x * pd[b].z + e.z * pd[b].x, dev = std::min(fabsf(z - side(x)), fabsf(z - side(x - lag)));
+      const float z = -e.x * pd[b].z + e.z * pd[b].x;
+      if (z < sideL - R || z > sideR + R || x - r - nose >= h.d) continue;  // beside the way, or behind what was found already
+      const float dev = std::min(fabsf(z - side(x)), fabsf(z - side(x - lag)));
       if (dev > R) continue;
       const float q = sat((dev - hw) / r), d = x - r * sqrtf(1 - q * q) - nose;
       if (d < h.d) h = {d, dot(o.v, pd[b]), o.who};
@@ -83843,6 +85856,7 @@ inline void Traffic::record() {
   recT[k] = gTime;
   auto &o = rec[k];
   o.clear();
+  o.reserve(rec[(k + FAR_N - 1) % FAR_N].size() + 16);
   for (auto &a : ag)
     if (a.on && a.car < 0) {
       const float late = (tick - a.at) * DT;
@@ -83980,6 +85994,7 @@ inline void Traffic::drawSignals(MB &b, vec3 eye) {
       }  // riders of the bikes in far traffic
   static const vec3 glow[] = {{.10f, 1, .45f}, {1, .62f, .08f}, {1, .10f, .05f}};
   const float dark = gEnv.night();
+  R.show = Renderer::EYE;  // the lenses throw no shadow of their own
   int lights = 0;
   if (signalArt.head.empty()) signalArt.init();
   for (size_t id = 0; id < signalArt.head.size(); id++) {
@@ -84004,6 +86019,7 @@ inline void Traffic::drawSignals(MB &b, vec3 eye) {
       }
     }
   }
+  R.show = Renderer::SEEN;
 }
 // ============================================================================
 //  17. THINGS TO FIND, PLACES TO GO
@@ -102187,6 +104203,14 @@ struct Stage {
     panel.resize(h > 1250 ? 2 : 1);
     return road.fb;
   }
+  // Its targets are there before he reaches for it: made once the window has kept its size for a moment, and kept.
+  int still = 0, wasW = 0, wasH = 0;
+  void expect(int w, int h) {
+    still = w == wasW && h == wasH ? still + 1 : 0;
+    wasW = w;
+    wasH = h;
+    if (still == 20) prepare(w, h);
+  }
   // Some drivers finish compiling a shader the first time a particular
   // framebuffer and depth state use it. Exercise those paths behind the
   // loading screen without opening any apps, running sound or reading photos.
@@ -102387,6 +104411,13 @@ struct Gallery {
   bool pending = false;
   Shot result;
   std::future<Picture> writer, loader;
+  // An exposure on its way from the graphics. It is read some pictures later, and by the writer, so that the street does not stop for it.
+  struct Film {
+    Picture p;
+    GLuint buffer = 0;
+    GLsync done = nullptr;
+  } film;
+  bool busy() const { return writer.valid() || film.done; }
   std::future<bool> settings;
   bool indexError = false;
   int restoreAt = 0;
@@ -102460,7 +104491,8 @@ struct Gallery {
     return data;
   }
   void capture(const Target &road, OS &os) {
-    if (request < 0 || writer.valid() || pending) return;
+    develop(os, false);
+    if (request < 0 || busy() || pending) return;
     Picture p;
     const int slot = p.info.slot = request;
     request = -1;
@@ -102474,10 +104506,12 @@ struct Gallery {
     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, copy.fb);
     glBlitFramebuffer(0, 0, road.w, road.h, 0, 0, p.w, p.h, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     glBindFramebuffer(GL_FRAMEBUFFER, copy.fb);
-    p.rgb.resize((size_t)p.w * p.h * 3);
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(0, 0, p.w, p.h, GL_RGB, GL_UNSIGNED_BYTE, p.rgb.data());
-    glPixelStorei(GL_PACK_ALIGNMENT, 4);
+    glGenBuffers(1, &film.buffer);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, film.buffer);
+    glBufferData(GL_PIXEL_PACK_BUFFER, (GLsizeiptr)p.w * p.h * 4, nullptr, GL_STREAM_READ);
+    glReadPixels(0, 0, p.w, p.h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    film.done = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
     drop(slot);
     photo[slot] = copy.tex;
     copy.tex = 0;
@@ -102487,13 +104521,25 @@ struct Gallery {
     p.info.when = fmt("%04d-%02d-%02d %02d:%02d", now.tm_year + 1900, now.tm_mon + 1, now.tm_mday, now.tm_hour, now.tm_min);
     long long id = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     p.file = fmt("IFONE-%lld-%02d.bmp", id, slot);
+    film.p = std::move(p);
+  }
+  void develop(OS &os, bool wait) {
+    if (!film.done || glClientWaitSync(film.done, GL_SYNC_FLUSH_COMMANDS_BIT, wait ? 1000000000 : 0) == GL_TIMEOUT_EXPIRED) return;
+    glDeleteSync(film.done);
+    film.done = nullptr;
+    Picture p = std::move(film.p);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, film.buffer);
+    const auto *px = (const uint8_t *)glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, (GLsizeiptr)p.w * p.h * 4, GL_MAP_READ_BIT);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
     // The file and the album entry must both succeed before the OS can show "Saved".
     // Take the OS snapshot here, then serialize index writes on the worker, never the GL thread.
     last = manifest(os, &p);
-    writer = std::async(std::launch::async, [p = std::move(p), dir = album, base = root,
+    writer = std::async(std::launch::async, [p = std::move(p), px, dir = album, base = root,
                          data = last, prior = std::move(settings)]() mutable {
+      p.rgb.resize((size_t)p.w * p.h * 3);
+      for (size_t i = 0; px && i < p.rgb.size(); i += 3, px += 4) p.rgb[i] = px[0], p.rgb[i + 1] = px[1], p.rgb[i + 2] = px[2];
       p.sample();
-      p.exported = p.write(dir);
+      p.exported = px && p.write(dir);
       if (prior.valid()) prior.wait();
       p.info.saved = p.exported && data.size() <= 1024 * 1024 && Saves::write(base, "ifone.txt", data);
       return std::move(p);
@@ -102502,6 +104548,11 @@ struct Gallery {
   bool finishShot(bool wait) {
     if (!writer.valid() || (!wait && !ready(writer))) return false;
     Picture p = writer.get();
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, film.buffer);
+    glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    glDeleteBuffers(1, &film.buffer);
+    film.buffer = 0;
     result = p.info;
     pending = true;
     if (!result.saved) {
@@ -102537,7 +104588,7 @@ struct Gallery {
     }
   }
   void keep(OS &os, bool quit = false) {
-    if (root.empty() || writer.valid()) return;
+    if (root.empty() || busy()) return;
     if (settings.valid()) {
       if (!quit && !ready(settings)) return;
       indexError = !settings.get();
@@ -102628,7 +104679,7 @@ struct Shell : Host {
     zoom = ::clampf((float)z, 1, 8);
   }
   void camShoot(int slot) override {
-    if (slot >= 0 && slot < PHOTOS && gallery.request < 0 && !gallery.writer.valid() && !gallery.pending) gallery.request = slot;
+    if (slot >= 0 && slot < PHOTOS && gallery.request < 0 && !gallery.busy() && !gallery.pending) gallery.request = slot;
   }
   bool camDone(Shot &s) override {
     if (!gallery.pending) return false;
@@ -102936,7 +104987,6 @@ struct Shell : Host {
       memset(in.hit, 0, sizeof in.hit);
       if (!active()) {
         release();
-        stage.releaseTargets();
         in = Input();
         saveIn = 0;
       }
@@ -102944,7 +104994,7 @@ struct Shell : Host {
     // The sequencer has its own audio clock. A folded phone needs no UI ticks, even while a photo is pending.
     if (owned) {
       // The shutter cannot accept another press while the previous frame is being written.
-      if (gallery.writer.valid() || gallery.request >= 0) L.busy = std::max(L.busy, num(.25));
+      if (gallery.busy() || gallery.request >= 0) L.busy = std::max(L.busy, num(.25));
       os.tick(dt);
     }
     // Collect the last settings write even if the player already folded the phone.
@@ -103010,6 +105060,7 @@ struct Shell : Host {
   }
   void quit() {
     if (!started) return;
+    gallery.develop(os, true);
     gallery.finishShot(true);
     gallery.keep(os,true);
   }
@@ -111766,6 +113817,24 @@ Semaphore();
 void Release(uint inNumber = 1);
 void Acquire(uint inNumber = 1);
 inline int GetValue() const { return mCount.load(std::memory_order_relaxed); }
+// Within a step the next job comes after microseconds, and falling asleep and waking up takes longer than that. Machines with few cores sleep at once
+void Linger() const
+{
+static const bool cRoom = std::thread::hardware_concurrency() >= 6;
+if (!cRoom || GetValue() > 0) return;
+const auto end = std::chrono::steady_clock::now() + std::chrono::microseconds(40);
+do
+for (int i = 0; i < 24; ++i)
+{
+if (GetValue() > 0) return;
+#if defined(JPH_CPU_X86)
+_mm_pause();
+#elif defined(JPH_CPU_ARM) && !defined(_MSC_VER)
+__asm__ __volatile__("yield");
+#endif
+}
+while (std::chrono::steady_clock::now() < end);
+}
 private:
 #if defined(JPH_PLATFORM_BLUE) || defined(JPH_USE_PTHREADS) || defined(JPH_PLATFORM_BLUE) || defined(JPH_PLATFORM_BLUE)
 #if defined(JPH_USE_PTHREADS)
@@ -112175,6 +114244,7 @@ break;
 }
 } while (has_executed);
 }
+mSemaphore.Linger();
 int num_to_acquire = max(1, mSemaphore.GetValue());
 mSemaphore.Acquire(num_to_acquire);
 mNumToAcquire.fetch_sub(num_to_acquire, memory_order_relaxed);
@@ -112765,6 +114835,7 @@ JPH_UNUSED(enable_exceptions);
 mThreadInitFunction(inThreadIndex);
 while (!mQuit.load(std::memory_order_relaxed))
 {
+mSemaphore.Linger();
 mSemaphore.Acquire();
 ExecuteJobs();
 }
@@ -124777,7 +126848,7 @@ class AtomicNodeID
 public:
 AtomicNodeID() = default;
 explicit AtomicNodeID(const NodeID &inRHS) : mID(inRHS.mID) { }
-inline void operator = (const NodeID &inRHS) { mID = inRHS.mID; }
+inline void operator = (const NodeID &inRHS) { mID.store(inRHS.mID, memory_order_release); }  // a full fence for each of these made half the cost of a tree
 inline operator NodeID () const { return NodeID(mID); }
 inline bool IsValid() const { return mID != cInvalidNodeIndex; }
 inline bool operator == (const BodyID &inRHS) const { return mID == inRHS.GetIndexAndSequenceNumber(); }
@@ -125567,12 +127638,12 @@ outBounds.mMax = Vec3(mBoundsMaxX[inChildIndex], mBoundsMaxY[inChildIndex], mBou
 }
 void QuadTree::Node::SetChildBounds(int inChildIndex, const AABox &inBounds)
 {
-mBoundsMaxZ[inChildIndex] = inBounds.mMax.GetZ();
-mBoundsMaxY[inChildIndex] = inBounds.mMax.GetY();
-mBoundsMaxX[inChildIndex] = inBounds.mMax.GetX();
-mBoundsMinZ[inChildIndex] = inBounds.mMin.GetZ();
-mBoundsMinY[inChildIndex] = inBounds.mMin.GetY();
-mBoundsMinX[inChildIndex] = inBounds.mMin.GetX();
+mBoundsMaxZ[inChildIndex].store(inBounds.mMax.GetZ(), memory_order_release);
+mBoundsMaxY[inChildIndex].store(inBounds.mMax.GetY(), memory_order_release);
+mBoundsMaxX[inChildIndex].store(inBounds.mMax.GetX(), memory_order_release);
+mBoundsMinZ[inChildIndex].store(inBounds.mMin.GetZ(), memory_order_release);
+mBoundsMinY[inChildIndex].store(inBounds.mMin.GetY(), memory_order_release);
+mBoundsMinX[inChildIndex].store(inBounds.mMin.GetX(), memory_order_release);
 }
 void QuadTree::Node::InvalidateChildBounds(int inChildIndex)
 {
@@ -125615,7 +127686,7 @@ outChildIdx = body_location >> 30;
 }
 void QuadTree::SetBodyLocation(TrackingVector &ioTracking, BodyID inBodyID, uint32 inNodeIdx, uint32 inChildIdx) const
 {
-ioTracking[inBodyID.GetIndex()].mBodyLocation = inNodeIdx + (inChildIdx << 30);
+ioTracking[inBodyID.GetIndex()].mBodyLocation.store(inNodeIdx + (inChildIdx << 30), memory_order_release);
 }
 void QuadTree::sInvalidateBodyLocation(TrackingVector &ioTracking, BodyID inBodyID)
 {
@@ -125871,7 +127942,7 @@ StackEntry &prev_stack = stack[top - 1];
 prev_stack.mNodeBoundsMin = Vec3::sMin(prev_stack.mNodeBoundsMin, cur_stack.mNodeBoundsMin);
 prev_stack.mNodeBoundsMax = Vec3::sMax(prev_stack.mNodeBoundsMax, cur_stack.mNodeBoundsMax);
 Node &node = mAllocator->Get(cur_stack.mNodeIdx);
-node.mParentNodeIndex = prev_stack.mNodeIdx;
+node.mParentNodeIndex.store(prev_stack.mNodeIdx, memory_order_release);
 Node &parent_node = mAllocator->Get(prev_stack.mNodeIdx);
 parent_node.mChildNodeID[prev_stack.mChildIdx] = NodeID::sFromNodeIndex(cur_stack.mNodeIdx);
 parent_node.SetChildBounds(prev_stack.mChildIdx, AABox(cur_stack.mNodeBoundsMin, cur_stack.mNodeBoundsMax));
@@ -125892,7 +127963,7 @@ node.SetChildBounds(cur_stack.mChildIdx, bounds);
 if (child_node_id.IsNode())
 {
 Node &child_node = mAllocator->Get(child_node_id.GetNodeIndex());
-child_node.mParentNodeIndex = cur_stack.mNodeIdx;
+child_node.mParentNodeIndex.store(cur_stack.mNodeIdx, memory_order_release);
 }
 else
 {
@@ -133406,8 +135477,6 @@ void ContactConstraintManager::FinalizeContactCacheAndCallContactPointRemovedCal
 {
 mCacheWriteIdx ^= 1;
 ManifoldCache &old_read_cache = mCache[mCacheWriteIdx];
-if (mContactListener != nullptr)
-old_read_cache.ContactPointRemovedCallbacks(mContactListener);
 old_read_cache.Clear();
 old_read_cache.Prepare(inExpectedNumBodyPairs, inExpectedNumManifolds);
 }
@@ -139156,8 +141225,11 @@ struct Space::Impl final : JPH::ContactListener {
       s.temp = new JPH::TempAllocatorImplWithMallocFallback(16 << 20);
       s.alone = new JPH::JobSystemSingleThreaded(JPH::cMaxPhysicsJobs);
     }
-    threads = std::max(0, std::min(th, (int)std::thread::hardware_concurrency() - 1));
-    if (threads && !s.pool) s.pool = new JPH::JobSystemThreadPool(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, std::min(threads, 4));
+    const int cores = (int)std::thread::hardware_concurrency();
+    if (th > 1 && cores >= 8) th += cores >= 12 ? 2 : 1;
+    threads = std::max(0, std::min(th, cores - 1));
+    if (threads && !s.pool) s.pool = new JPH::JobSystemThreadPool(JPH::cMaxPhysicsJobs, JPH::cMaxPhysicsBarriers, std::min(threads, 8));
+    else if (cores >= 8 && s.pool && s.pool->GetMaxConcurrency() <= threads) s.pool->SetNumThreads(std::min(threads, 8));  // the street came first and asked for less
     room = std::max(256, std::min(n, 60000));
     sys.Init((JPH::uint)room + 65, 0, (JPH::uint)std::max(8192, room * 3), (JPH::uint)std::max(4096, room + room / 2), trees, treeOk, pairOk);
     sys.SetGravity(JPH::Vec3(0, -9.81f, 0));
@@ -139478,9 +141550,14 @@ struct Space::Impl final : JPH::ContactListener {
       if (w.on) bi().SetLinearVelocity(JPH::BodyID(w.inner), JPH::Vec3::sZero()), w.c->SetPosition(w.c->GetPosition());
     for (Joint &j : joint)
       if (j.on && j.force > 0 && (awake(j.a) || awake(j.b)) && strain(j) > j.force * dt) cut(j);
-    // the hardest knocks first
+    // the hardest knocks first; they arrive in whatever order the threads found them, so equal ones need an order of their own
     const int n = std::min(knocks.load(), (int)rough.size()), top = std::min(n, 64);
-    std::partial_sort(rough.begin(), rough.begin() + top, rough.begin() + n, [](const Knock &a, const Knock &b) { return a.impulse > b.impulse; });
+    std::partial_sort(rough.begin(), rough.begin() + top, rough.begin() + n, [](const Knock &a, const Knock &b) {
+      if (a.impulse != b.impulse) return a.impulse > b.impulse;
+      if (a.a != b.a) return a.a < b.a;
+      if (a.b != b.b) return a.b < b.b;
+      return a.p.x != b.p.x ? a.p.x < b.p.x : a.p.z != b.p.z ? a.p.z < b.p.z : a.p.y < b.p.y;
+    });
     knock.assign(rough.begin(), rough.begin() + top);
     ms += (std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - t0).count() - ms) * .1f;
   }
@@ -141218,6 +143295,7 @@ void draw(const View &v, float mix, Mesh &m) {
   bodyMix = mix;
   zedDraw(b, v, mix);  // first: helpers bend the dead while the rest is drawn here
   if (!trainTunnel()) stationDraw(b, v, mix);
+  else stationAhead();
   trainDraw(b, v, mix);
   if (run.phase != DOWN && run.phase != DEAD && run.phase != UP) gunsDraw(b, v, mix);
   fxDraw(b, v, mix);
@@ -144190,7 +146268,10 @@ void stationOpen(int si, uint32_t seed) {
     }
   }
   for (int k = 0; k < std::min(3, past / 3); k++) addBlaze(spot(-4, 2), r.r(60, 200), r.r(.5f, .9f));
-  for (Slab &s : slabs) slabMesh(s);
+  for (Slab &s : slabs) {
+    s.dirty = true;
+    if (!trainTunnel()) slabMesh(s);  // else stationAhead() does it, a few a picture
+  }
   flowBase();
   for (const Breach &h : breaches)
     if (h.open) flowNiche(h);
@@ -144414,8 +146495,30 @@ static float lampNow(const Prop &q, int i) {  // 0..1
   if (slow < q.flick * 2 - 1.15f) return n > .1f ? q.bright * .7f : 0;
   return n > .42f - q.flick * .3f ? q.bright * .35f : q.bright;
 }
+static Cooked stShellNext;
+static size_t stShellSent = 0;
+static bool shellArrives(size_t most) {  // the building's own mesh, by the megabyte: a portion a picture as long as nobody sees it
+  if (stShellJob.valid()) {
+    if (most != SIZE_MAX && stShellJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+    stShellNext = stShellJob.get();
+    stShellSent = 0;
+  }
+  if (stShellNext.v.empty()) return true;
+  if (!stShell.trickle(stShellNext, stShellSent, most)) return false;
+  stShellNext = Cooked();
+  return true;
+}
+void stationAhead() {  // in the tunnel, a little in every picture
+  if (!stReady) return;
+  int k = 0;
+  for (Slab &s : slabs)
+    if (s.dirty && k++ < 4) slabMesh(s);
+  if (!k) shellArrives(512 * 1024);
+}
 void stationDraw(MB &b, const View &v, float mix) {
   if (!stReady) return;
+  for (Slab &s : slabs)
+    if (s.dirty && !s.g.n) slabMesh(s);
   for (int k = 0; k < 2; k++) {  // damaged walls are made again, two in a picture: those that have waited longest
     Slab *w = nullptr;
     for (Slab &s : slabs)
@@ -144428,7 +146531,7 @@ void stationDraw(MB &b, const View &v, float mix) {
     if (s.dirty) s.since += 1;
     if (s.g.n) R.statics.push_back(&s.g);
   }
-  if (stShellJob.valid() && (!stShell.n || stShellJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready)) stShell.commit(stShellJob.get());
+  if (!stShell.n || !stShellJob.valid() || stShellJob.wait_for(std::chrono::seconds(0)) == std::future_status::ready) shellArrives(SIZE_MAX);
   R.statics.push_back(&stShell);
   for (Trim &t : trims)
     if (t.g.n) R.statics.push_back(&t.g);
@@ -144521,6 +146624,7 @@ void stationOpen(int i, uint32_t seed) { stn::stationOpen(i, seed); }
 void stationEnd(int side, bool open) { stn::stationEnd(side, open); }
 void stationTick(float dt) { stn::stationTick(dt); }
 void stationDraw(MB &b, const View &v, float mix) { stn::stationDraw(b, v, mix); }
+void stationAhead() { stn::stationAhead(); }
 void stationShot(const phys::Hit &h, vec3 d, int arm, float power) { stn::stationShot(h, d, arm, power); }
 void stationBlast(vec3 p, float r, float power) { stn::stationBlast(p, r, power); }
 bool stationSaw(const phys::Hit &h, vec3 d, float dt) { return stn::stationSaw(h, d, dt); }
@@ -145576,6 +147680,8 @@ static void trainMeshes() {
     segMesh[k].upload(m);
   }
 }
+
+void trainReady() { trainMeshes(); }
 
 // ---- bodies ----
 static bool tornAt(const Hurt &h, vec3 p, float grow = .9f) {
@@ -146650,11 +148756,11 @@ void trainDraw(MB &b, const View &v, float mix) {
     for (Car &c : car) {
       if (!c.on || (round == 0) != (fabsf(c.in(v.eye).x) < HX + 6)) continue;
       for (int s = 0; s < 3; s++)
-        if (c.dirty[s] && built < 3) {
+        if (c.dirty[s] && built < 1) {  // three milliseconds each: one a picture
           scratch.clear();
           carMesh(scratch, c, s);
           c.mesh[s].upload(scratch, true);
-          c.dirty[s] = false, c.mine[s] = true, built++;
+          c.dirty[s] = false, c.mine[s] = true, built += 4;
         }
       for (Leaf &l : c.leaf)
         if (l.dirty && built < 6) {
@@ -147666,6 +149772,7 @@ struct ZHole {
   int what;  // 0 torn cloth, 1 a bite, 2 open ribs, 3 open belly
 };
 static void zbake(ZCast &c) {
+  struct Unseen { Unseen() { gUnseen = true; } ~Unseen() { gUnseen = false; } } unseen;
   const Look &L = c.look;
   const vec3 *j = c.sk.j;
   Rng r(c.seed * 7 + 5);
@@ -148906,7 +151013,7 @@ struct ZCrew {  // bends several bodies at once, behind the back of whoever draw
       ZTask &t = task[k];
       Was &w = was[t.slot];
       t.v = &h.v[t.base], t.go = &h.go[t.base * 4], t.i = h.i.data();
-      t.was = w.picture == picture - 1 && w.id == t.id && w.cast == t.cast && w.lod == t.lod ? &h.last[w.first] : nullptr;
+      t.was = w.picture == picture - 1 && w.id == t.id && w.cast == t.cast && w.lod == t.lod && w.first + t.h->v.size() <= h.last.size() ? &h.last[w.first] : nullptr;
       w = {t.id, t.cast, t.lod, picture, t.base};
     }
     h.join = [] { zcrewJoin(); };
@@ -151962,6 +154069,8 @@ static void gunsMake() {  // needs the GL context
   foreArm(b, madeLong, l.skin, cloth, true), up(PC_SLEEVEL, 10, .013f);
   foreArm(b, madeLong, l.skin, cloth, false), up(PC_SLEEVER, 10, .013f);
 }
+
+void gunsReady() { gunsMake(); }
 
 // ---- how each of them behaves ----
 struct GunSpec {
@@ -156739,13 +158848,15 @@ struct Game {
     ink.init();
     R.makeNoise();
     startFaces();
+    under::gunsWarm();
     show(.1f);
     R.init(show);
     ui.init();
     IFone::phone.stage.init();
     show(.55f);
     W.init(show);
-    R.dyn.reserveCrowd(actors);
+    R.standing = [](vec3 eye, const Cull *map, int maps) { W.standing(eye, map, maps); };
+    R.reserveCrowd(actors);
     chart.init();
     Kit().puddles();
     {
@@ -156770,13 +158881,27 @@ struct Game {
     show(.95f);
     (void)IFone::synth();
     snd.prepare();
-    under::gunsWarm();
+    ready();
     sk8.respawn({-33, 0, -1}, 0);
     sk8.fade = 1;
     sk8.animate();
     for (int i = 0; i < 4; i++) tick(false);
     prev = cur;
     cam.snapTo(cur);
+  }
+  // What would otherwise be made in the middle of the game, by whoever needs it first.
+  void ready() {
+    signalArt.init();
+    harbor.build();
+    for (int q = 0; q < 3; q++) {
+      for (int t = 0; t < 3; t++) shoeMesh(t, q);
+      for (int t = 1; t < 9; t++) hatMesh(t, q);
+      for (int t = 0; t < 3 && q < 2; t++) glassesMesh(t, q);
+      for (int t = 0; t < 2 && q < 2; t++) handMesh(t, q);
+    }
+    gShelf.open();
+    under::gunsReady();
+    under::trainReady();
   }
   // One small thing of every kind in daylight, at night and in the rain, drawn behind the loading picture: the graphics driver finishes a shader when something
   // is first drawn with it, and nobody should meet that pause in the street.
@@ -156947,8 +159072,9 @@ struct Game {
     }
     nobodys();
     sane();
+    static const Snap blank{};
     prev = cur;
-    cur = Snap();
+    cur = blank;
     cur.t = gTime;
     cur.hour = gEnv.hour;
     if (hero.mode == PM_BOARD) sk8.write(cur);
@@ -157202,6 +159328,8 @@ struct Game {
       meter = FrameMeter{!meter.on};
     }
     dt = std::min(dt, .05f);
+    // Where every picture takes a whole number of ticks it should show the last of them as it is: a blend with the one before holds back what the hands just did.
+    if (const float n = dt / DT; n > .5f && fabsf(n - floorf(n + .5f)) < 1e-3f && mode == PLAY) acc += clampf((float)(DT * .96 - acc), 0, DT * .03f);
     View v = advance(dt);
     mix();
     draw(v, dt, fb, pw, ph, scale);
@@ -157221,11 +159349,12 @@ struct Game {
       gShelf.world = &actors;
       gActorView.begin(v);
       gLens = v.eye;
-      gLensZoom = tanf(v.fov * .5f) / tanf(.5f);
+      gLensZoom = tanf(v.fov * .5f) / tanf(.5f) * R.coarse();
       gWatch = v.eye;
       under::draw(v, underMix, actors);
       gShelf.world = nullptr;
       gActorView.active = false;
+      R.house();
       R.movers(actors);
       R.render(v, under::me.p + vec3{0, .8f, 0}, fb, pw, ph);
       if (mode == PLAY)
@@ -157235,6 +159364,7 @@ struct Game {
       return;
     }
     W.draw(v.eye, norm(v.at - v.eye), clampf(tanf(v.fov * .5f) / .55f, .65f, 1.25f));
+    R.house();
     R.startWalls(v);
     lanternLights(v.eye);
     Mesh &m = actors;
@@ -157246,8 +159376,9 @@ struct Game {
     gShelf.world = &m;
     gActorView.begin(v);
     gLens = v.eye;
-    gLensZoom = tanf(v.fov * .5f) / tanf(.5f);
+    gLensZoom = tanf(v.fov * .5f) / tanf(.5f) * R.coarse();
     gWatch = s.flags & SNF_HIDE ? vec3{0, -1e6f, 0} : s.sk.j[J_HEAD];
+    gCast.begin(&m);
     player.draw(b, s, v);
     havoc.draw(b, s, v);
     if ((s.flags & SNF_BOARD) && (s.mode == PM_BOARD || (len(s.boardP - v.eye) > .62f && len(v.eye - s.sk.j[J_HEAD]) > .42f)))
@@ -157262,7 +159393,7 @@ struct Game {
     under::cityDraw(b, v);
     gShelf.world = nullptr;
     gActorView.active = false;
-    R.movers(m);
+    gCast.close();
     fx.emitQuads(v);
     auto &hand = IFone::phone;
     if (hand.active()) {
@@ -157270,6 +159401,7 @@ struct Game {
       hand.present(fb, pw, ph);
       return;
     }
+    hand.stage.expect(pw, ph);
     R.render(v, s.pos + vec3{0, .8f, 0}, fb, pw, ph);
     if (photo.on)
       photo.paint(s.veh_[s.veh], fb, pw, ph);
@@ -157279,6 +159411,475 @@ struct Game {
   }
 };
 static Game game;
+
+// ============================================================================
+//      The program's icon: a cab with the G of the crate stencil on it, and
+//      from 48 pixels up the red spray with '02. Drawn for this game, one
+//      picture for each size, kept as PNG files, eight bytes to a number.
+// ============================================================================
+#if defined(_WIN32) || defined(__linux__)
+#define ICON_16 \
+  0x0a1a0a0d474e5089, 0x524448490d000000, 0x1000000010000000, 0xfff31f0000000608, 0x414449f900000061, 0x41c57ff863da7854, 0x39afff45fb35ffe2, \
+  0x18513fe1dd7ff8bc, 0xefe197a807a416a4, 0x27fcd8aeffe59b15, 0xfe6f3bfc32f48307, 0x59dc30ff8b05dfe1, 0x062b0a58445ff9a8, 0x77f865e905ab21c9, \
+  0x8619a5c6323ff4c6, 0x1ff8693dfc33d5d1, 0x0cc30627c62b2319, 0x8a28c647feea8f7f, 0x35073f8661b0e4d1, 0x30f9d003646323ff, 0x030ff7f0c2cc6431, \
+  0x2ecfec5d0e4d804e, 0x623c36c518c8ffc5, 0x647fdcbb7bf0cc30, 0xfffd33d5d016284c, 0xf6e3fb17190197fd, 0xb58fc33d5d0e4811, 0x7da7300cc129ff92, \
+  0xf133e5498c0f70ff, 0xf4fe7c172067ffb0, 0xc95f7996e0e18199, 0xc8789535f6c419b1, 0xf707e3ef2ef2eaf4, 0x9b588ff7fee2117e, 0xf7fca560c779bcdf, \
+  0xb39d001f67e8969e, 0x0000989cf843d207, 0x42ae444e45490000, 0x0000000000008260
+#define ICON_20 \
+  0x0a1a0a0d474e5089, 0x524448490d000000, 0x1400000014000000, 0x1d898d0000000608, 0x414449350100000d, 0xff82006063da7854, 0x023870dffe7c1dd7, \
+  0x3df8893ff881efc4, 0xd761b0060cd02f58, 0x154ffdb55ffe036c, 0xe3ab25dfe18b340c, 0xfd691677191ffc40, 0xd06a418bc2961117, 0x47f3f86262cc81f5, \
+  0xbddc64065fefe193, 0xa6835600210303f0, 0xfc7fbfc31316640f, 0xb3407d7402c41218, 0xbc1918e81903fe98, 0xbd360191828e26dc, 0xee4d10bba0b6184c, \
+  0x6497a6c6381166e5, 0x8989865e82610903, 0x98997994c0c7bc07, 0x683b140ff81b0148, 0x00e0ac5ec5401918, 0x2597a098c8726c63, 0x949963ca60a07e22, \
+  0xd019ff3f948e0874, 0xb06a40b3613fb171, 0x353ff246b1f865e9, 0x8b34998252175631, 0x3c181899b3641918, 0xb3ff2e4d8831818e, 0x5fffc11926064ed5, \
+  0x8ff4793c9e04a818, 0xdc3fdf3592b4ed61, 0x3cfcb93620739783, 0x909eace0a676f12f, 0xf7f894d72d274bed, 0xf55d527ffffd9789, 0xff2f976b8667d3e9, \
+  0xcbdb6934d5f9368d, 0xbfec96b1ce5c004a, 0x4549000000007b82, 0x0000826042ae444e
+#define ICON_24 \
+  0x0a1a0a0d474e5089, 0x524448490d000000, 0x1800000018000000, 0x3d77e00000000608, 0x4144497e010000f8, 0xff82806063da7854, 0xfb3c775fff3ded37, \
+  0xff1c37fffbc386ff, 0xcd0066417a818793, 0xfff9819ffc1b8062, 0xaafff7fe2036db55, 0x6c5759a060ea7fdd, 0x0d62bffe3366419a, 0x5ee81a031f719ab4, \
+  0x8209a501898c1ef0, 0xcffc63fffe0a8c60, 0x200ee5a2eff0cee8, 0xc248a584458e8ffe, 0xf7f0c4cd9900ccd8, 0x015260603310019f, 0xf2633bff66403336, \
+  0x30f2892170c61b1f, 0x186c065feffff4cc, 0xff0c4cc30f2a901d, 0xfc9a01d186c15e80, 0xc039971828a22dcb, 0xe308c61b06ba0038, 0xb05b40ffa66164bf, \
+  0xbffb8b8a80208c61, 0xa0220c0399718ac3, 0x4710e1104630d84d, 0xee1792384cc34797, 0x2f07dd25325a4864, 0xf8603eb131807056, 0x4e6a4c363fe143bd, \
+  0x7004203ef10e65c6, 0xc5c36138607fc1c5, 0x1ccb8b520d9bc401, 0x0312d3fea5eb9f86, 0x39019896819ff07d, 0x12d4c707b87fbea2, 0x4cd94647f9e21267, \
+  0x9c93031de6f3781c, 0xe1e4f0595a3bc310, 0xa4cde4a76b0cdfdd, 0xff92c2a2f880b076, 0x58ed36c10a44bd8b, 0x9073882db515e135, 0x59a97dd59de28038, \
+  0xfe2414743762e681, 0xeffec76bbdc16b90, 0x2f888fb943e33f59, 0xc654f9af48005ccc, 0x49000000005e8cda, 0x00826042ae444e45
+#define ICON_32 \
+  0x0a1a0a0d474e5089, 0x524448490d000000, 0x2000000020000000, 0x7a7a730000000608, 0x414449be010000f4, 0xff02406063da7854, 0xf6b8eebffec7da6f, \
+  0xca9ffc40a7c70dff, 0xe80c1da06cd829f8, 0xecd7fff92b35ffe0, 0x183e9fff66bffe76, 0xaeff01dc3c959764, 0x7d3ff6c577f91cd8, 0x25592fef8861cdb1, \
+  0x2cee1f1ffd6cbbfe, 0x0612452c222ffad6, 0x7f866ec82e6421e9, 0xb85c7ff100772d17, 0x008ee1cb649348b3, 0x7f866ec83667c5ea, 0x985c7ff1005fcde7, \
+  0xbb20d99f1861cb5c, 0x25a06717fdfe1859, 0xdfc338ac9f1ff7f8, 0xa2be6c61f1ff26d3, 0x8ffff86166185a86, 0xbfda9087a2915f74, 0x457d58c3e3fe0c27, \
+  0x08c8069818290f40, 0x00ee0300e0f47201, 0xd8c3e3feb4873f86, 0xf0d8b52e3c9080a2, 0xb5210147da422780, 0x06b187c7fcaaf67f, 0xc087c0f0c2d4152b, \
+  0xeb4a61f1ff0a9def, 0x69ab2810b3e64202, 0x1e2953813030175d, 0xbd60ddb648c8125c, 0x3ffa59b5f867cc04, 0xf483d07a4c9edc21, 0xc6408dafc3366310, \
+  0x0ffea4eb9f866200, 0x40fff246b1f86624, 0x1ee1fefbb8f40662, 0x0300c3133cb5a60a, 0x81a4add66a6e2126, 0x3309c93031de6f37, 0xf778793c07281bbc, \
+  0x19e86b25e9dac337, 0x4cede23e7972c8e7, 0xfa9ece17213d99c1, 0x317dfc289bdf6f4d, 0x7a7c22704acbcb69, 0x66e93f9fcff66f79, 0x1f850b063fdb1739, \
+  0xf5ef9567eb1218be, 0x97f12f2eaa7b1230, 0x87ffc9d6f0f051da, 0x03322ae59efc2fb6, 0xb036df826d004ed9, 0x4900000000e7ad9b, 0x00826042ae444e45
+#define ICON_40 \
+  0x0a1a0a0d474e5089, 0x524448490d000000, 0x2800000028000000, 0xb8fe8c0000000608, 0x414449560200006d, 0x14484196d5da7854, 0x043a09a73fc71851, \
+  0x5907604928db1a81, 0xd0639b9bad120f22, 0x2ea75463a8208229, 0x043c148b1d8f621d, 0x41492618e8976812, 0x6c9ad22a5ed85106, 0x6cdd230a2cad61cc, \
+  0xb2b337fbcced993d, 0xebed333b5fb0e691, 0xcfffcdf7987b1f83, 0x4c29ad11efb3fef7, 0x33d2c00d754c09eb, 0xa8a52217560e6fee, 0x7e4da7bf7a596ae1, \
+  0x60f6775e137d1985, 0x68d76c25505db74a, 0xa3b339b571b6d037, 0x81487ee4c2ca6615, 0x663a0cbf4f3c3299, 0xd3cf09905330b747, 0xd244c527b55ef4ca, \
+  0x71739e8e50fb1311, 0x47077bc20435d7d4, 0xf7b463a29c54f3cb, 0xab730c239449978b, 0xbd8c246f3d34324c, 0x5732c2394091844f, 0x725546245e29a382, \
+  0xb3804beff43542d0, 0x7d08701ef8c485aa, 0x8381b59e725d4c82, 0x820254257d54509f, 0x84953eccfda5556d, 0xb8f39f6d11259808, 0x295fd98ab77c1c15, \
+  0x6e4197aab3209bd5, 0x77316df8383899d9, 0x18af83fe3f3eb95d, 0x654fb33f69543301, 0xecfbcaac8f41391e, 0xf5114b37c1c13b07, 0x0a9067d2827e9095, \
+  0xae19b7d8438076f7, 0xea35793c4609f06e, 0x559790a911e82aa3, 0xef8bbb5de123e906, 0x72e08ddb8fd2ea62, 0x1bf8ef79ecf054e9, 0x33719900d5be5a4d, \
+  0x43320d41f7d77248, 0xaa0feeff2964e5eb, 0xdda949837c914eb5, 0x4a40b72e614da42c, 0x87d3f06ac82d2d53, 0x35646f05b62505b7, 0x9ef46e9e71ff38b8, \
+  0xfc41f1496738b13c, 0xdd70fe70d349bcfe, 0xc8ccf5dafa78e501, 0x8677183bd36caccd, 0xcf15f8b0faf9dc2f, 0x1642cd9d3dd97d8c, 0x3b9f90da58f5cd73, \
+  0xdf5f6ceb705972b6, 0xd0c8e8db607771b2, 0x81a94bfbd538e3ac, 0xd5dacff6faa7b937, 0x99f2f068bbac2a71, 0xb15dcec9b113478b, 0xece0cea226a3737c, \
+  0x1fdf6c347b18e7fb, 0xb5e9eb687d2df2ba, 0x813bb3bc41027e7e, 0x4900000000d24665, 0x00826042ae444e45
+#define ICON_48 \
+  0x0a1a0a0d474e5089, 0x524448490d000000, 0x3000000030000000, 0xf902570000000608, 0x414449dd06000087, 0x5550095addda7854, 0xab1ad465c5fe1855, \
+  0x944d914c0fedf0d1, 0xa52d1d4753db1e5d, 0xb714b4b71c932a65, 0x4911d1872c51cd09, 0xd40b725116c9dcd1, 0x7318a99b52adcd02, 0x4b082832474d1248, \
+  0xb9d7ef7780b64406, 0x1e03df7067b3c9e7, 0xdff3dce6f99fed3c, 0x7ffffcf7fdf39ff3, 0xd18ae08cd440bbee, 0x266367e097a35717, 0xcc50938066288eae, \
+  0x5b22712c5c6cfc39, 0x96b8d5713d8d5f82, 0x8a718180f0189819, 0xb5fc9e6f7604035e, 0x0f01957d12b8a188, 0x9adfca397172a236, 0x602c8fc823df9e7c, \
+  0xddef9ae24050f037, 0x989ef0d97080e2c3, 0x5ac47e420987811f, 0x327f106614bfd3f3, 0xbc724390e14fe208, 0x3cd21bb555f5fa17, 0xc3f901060fb2d6b6, \
+  0x19e6203868b849c3, 0xbe421dbdcb2d8720, 0x4207b4d6b67cd209, 0x145e863f891a585e, 0xcbccb2d84b470e2f, 0xd6e579b04e2de4a1, 0xdc86e62439a10fb5, \
+  0x26f9047425a04e66, 0x2c6ef718176badc8, 0x5fed229c80231e0d, 0x24bc893a246eb1f7, 0xbf8d3a201bbb580e, 0xb60e4007ce16d643, 0x8f0b85ed6ca3b8e2, \
+  0x6b611dc713d83943, 0x9b0728db64485c27, 0xdfa1e276b641dc71, 0x8cd839021dbe1201, 0xaeed6e8d1df61b63, 0xb528ca96196270c5, 0x9d31730cb13994b7, \
+  0xc76b50856c1c82f3, 0x07210dce05b6d9cb, 0x80e62701c1ffdf84, 0x776b40e7f1c7f203, 0x8b5624096e105fe0, 0x39ed15a848837ee6, 0x35b28de7b0b24189, \
+  0x92fea917adb7efe3, 0x7e44ea9c6261afc0, 0xc126e0d95433d62d, 0xda4959b0721dca74, 0xde4f018d5682fb60, 0x3724aa86e5dbadb3, 0x6e1d55eca3d7cc54, \
+  0x6efd47a29d51ebc7, 0x5a5bf7e3a959dc37, 0x1cb60e41ba4f1a83, 0x29460d4f0eed8b68, 0x1d68d28f46b3b855, 0x7467cfe22df4424a, 0x78d41ae2df40fda8, \
+  0x60da074d8194dd82, 0x15b56f74895fdc1b, 0x5f4cfd56b4fcafd1, 0x7253f5d0d4aa462d, 0x5069256e3548c49b, 0xe65ed3a35ab5a099, 0x485dfdcda1757b82, \
+  0x515a1899f43415d1, 0x66575a052a328bdd, 0xd3f957ad252689a2, 0x4e89855a507abf98, 0xbed82d3d6f7d3355, 0x25655ba15faef283, 0x51ed2e7a5deb3ee4, \
+  0xc6a45ca1245bd3ba, 0x39034c78de09bbc2, 0x43129d6cfc47f238, 0x705fa3d1c92082fd, 0x39996ff0db4de6dd, 0x5c5c503de9b875e3, 0xe6bc11e650e5fb82, \
+  0x6a66ca3526cd42af, 0xc0ca88ca3c6a3f39, 0xb9dcc2a4186c0e91, 0x3473f77bbd99380b, 0xec77ae5abf1b8dc9, 0x1f8c22c2c2dbc9d8, 0xadada811f0888317, \
+  0xf7d5ec4b0d5f3ae3, 0x0470721a964351f8, 0x58956b2615571f71, 0x89c27f77bb1a94fa, 0xf4663c21607ea6a4, 0x59f7d3d26362f0d3, 0x10d8e02f8998f13d, \
+  0x8dfa2a2855aac60d, 0x9d68e6e286bdbceb, 0x1c1c82a67fd51f85, 0xd5035589429040e1, 0xe1bee7738d5dc378, 0x1999b788fcee7644, 0x87402f2151a31187, \
+  0x835d5d575ce180c0, 0x665c6af5d3118370, 0x2d2d2fae3f6f48fa, 0xb162bc93c54ab445, 0x544611c0e4b4259a, 0x1f61c4e31dd34906, 0x0a3915106b79760d, \
+  0x9c29c9bbc7cce673, 0xc343c922276f3bd4, 0xd7017ae0a7554949, 0xf987503d70188547, 0xa7dd720ffbfde9cc, 0xf2b63cc03f113307, 0x3efe073117ca256d, \
+  0x176ca2bc242d84a4, 0x2e6bee7e44acd3f9, 0x6563a29875fc1793, 0xef1bb52527357131, 0x734f2793f13d203a, 0x18d9847063e3d3fd, 0x40641c15212da2c2, \
+  0x935b8758279b006e, 0x18320732514aa895, 0xac4e7da930903b49, 0xc6168bf1aab1a81a, 0x83f583399edf5273, 0x8eb2b20731a6f7cd, 0xa15423cf09c4fd72, \
+  0xa3f8ffde79ce4e42, 0x30f671f827624c34, 0x1799b25545a61fbe, 0x5132a06740aa7dd5, 0x4868468580a07169, 0xa528825252562704, 0x5de5e72259bdae39, \
+  0x2fc7c470e090fae2, 0x050410b0ffbec4b5, 0xcc6385da9784f186, 0xa809d17601dd52f3, 0xa8d38ed275615f79, 0x08c22dc5e6493139, 0x54545492b89484e6, \
+  0x324b73278027d7c0, 0xeadfee979f07b064, 0xa242e683fe37dbba, 0x481c5b6612cae32d, 0xd54b4ac24562d1f7, 0xfef27f9bcdeaca91, 0x8ac7b5db48a96db6, \
+  0xb7bf1278e73399f0, 0xd231842ee6e20b71, 0x2ce8429d0f24e7c8, 0x5084e944aeb7ca07, 0x3ececf7d5813138b, 0x793c9bb256d39ff6, 0xbb832c964bb92f2a, \
+  0xb239614c167e60db, 0x6e44cdc7d6046464, 0xba2e01705efc29ce, 0xbd7a101f59de54be, 0x049932f4be7a953a, 0x3eda574506d2bbf3, 0x26d69d32994d3667, \
+  0x5e6eb469d8d8a3ad, 0x5fb9614aeca87d1c, 0x9d3b283449d8c6d3, 0x69ddd58fa3abf44e, 0xcd276fb8942e13d6, 0x5c5481cf2f20f408, 0xdf7ffb1ac5234bf4, \
+  0x17ef164884d03b59, 0x59ad2a6c39786986, 0x6b5799afd2f8b443, 0x1a5e219d8838a636, 0xfac0e277cf5aba78, 0xae8f62623ef71712, 0xc7a72f2c4a71f79d, \
+  0xb6e7b4899436885d, 0x0289dd14376c5540, 0xb4a5fb862f21767b, 0x412b7b4455c3a041, 0x550343437d3dc265, 0x493ec73bce5e5f16, 0x9ab8d2dda7a8ec2e, \
+  0xd54548ccadbcf382, 0x76148d4dcb30270f, 0xdf6b2a75a767ec1e, 0xce2db3a5f546a01c, 0xbb378b71eb846d37, 0xb159de5af7d73d97, 0xab6e514d42681d33, \
+  0x481d9daca9ee1be7, 0xab6e29b19072ffd6, 0x0bf65738ed681c33, 0x567dee937ec4e96d, 0xdf6f36dc2e2f2bb9, 0x73be98fac67dd59a, 0x25fecdb60fdce2e9, \
+  0xc47f43f1ece81049, 0x4076559c9ded2a0e, 0xc33b3efa135bf076, 0x4f62d700f8f664f8, 0x96bc281dace4c29d, 0xb69d9b53d8be6f83, 0xc73416d794c1caea, \
+  0xf29a1cc1c0b71ff5, 0x4549000000005774, 0x0000826042ae444e
+#define ICON_64 \
+  0x0a1a0a0d474e5089, 0x524448490d000000, 0x4000000040000000, 0x7169aa0000000608, 0x41444962090000de, 0x1450095aedda7854, 0xb7765a84827e1a57, \
+  0x80ccf4f74c302acc, 0x8515065c30078288, 0x788d573d644b08a8, 0xe3529a9623c1abac, 0xe35131bba2265319, 0x2823112945d8689a, 0x78964c2f1477ae58, \
+  0x10789b23044118a0, 0xbdf7fe81ce40745d, 0x6430b7620e38d0d7, 0xebdefddd57d55e40, 0x77f7ffbfebefffbf, 0x9dc1fc8348d420cf, 0x09c8548c24f046e0, \
+  0xd160211b8628c1ce, 0x8c14fde367063ea0, 0x4deb706dc901c228, 0xe395067211b43605, 0x1036830e106eb42d, 0xec808a0f67c8d24e, 0x29cc05b685bc7a81, \
+  0x807501c4f9f23827, 0xae1e20f5c156821f, 0x39682dc209b6840f, 0x6226030fc02a6ae1, 0x90cfa9ff40d5e001, 0x6bf81806b3e10c0f, 0xc82aff564095e003, \
+  0x2fdabf80144437ea, 0xb859cc052bc27715, 0x8f206afe0a0159fb, 0xfb00f02dd60e403b, 0x47f5cb6c40598c2e, 0xc82251f03e71023e, 0x303904095fcd1bec, \
+  0x1725fa6411237927, 0x67c53df72fe23b84, 0xd9bbbe6eb15201be, 0xedf1c96be0228bc9, 0xa4bcff5e23a47025, 0x54b453d78f7f4816, 0x73cc9d49c2d6bbab, \
+  0xf82bfc0238be8001, 0x9fe7752d052001cb, 0x4702bfc3e4ff5485, 0x606e8b2052c5b200, 0x6b78d19a3b6cff36, 0x0040ad000bb50010, 0x90a903a19358fab3, \
+  0x45605356d25ab893, 0xd94b6d86e42a4bc3, 0x5da0176805da026a, 0x0bde9354005b5780, 0xd7f76196e65642a4, 0x096050d6a10af984, 0x043ad417aab9a095, \
+  0x500224ad05955730, 0xa039390a907769f5, 0x75a17356c8bfe7a9, 0x402ed836f95680e4, 0x04ad968042ad00bb, 0x41a82aa80340229b, 0xcbc1507d463585d5, \
+  0x0b72152d82e9852c, 0xe12f8b6a6f9ca681, 0x4308b8febab13e91, 0xf9554790babf6f5f, 0x480bb8faa9c5923c, 0xfb0cb6cccba5ac85, 0x12beca19c122a19d, \
+  0x992ce03b1c58e4b6, 0x2c844b27863eaa13, 0x5884af6d4b689ba7, 0x374ab6f595820e77, 0xa885ee06a668a169, 0x68bfa404c6bf8ee1, 0x925543538e1e0696, \
+  0xc81fa179a9feca16, 0xa6804721520b5470, 0x0717b52067b172da, 0xfdc0d0afd018e67f, 0x3e640f3f49069aa1, 0xc81fa8d3452aaf39, 0x34025908904f0470, \
+  0xd4bd6703053f2d83, 0x157082adec1f4992, 0x60c058b00c8e1e0b, 0x8db07859bda58186, 0x6739fa50d50fe283, 0xc85483561c3207e2, 0xb78761056c25e012, \
+  0x2bf825677d8150f6, 0x790c989ebee0c094, 0xc58c1c9ed3c10814, 0x18181c3cfb8ee111, 0xceb63097afb0b1cf, 0x761d329d4c6d454d, 0xb4819d4ea709d8ec, \
+  0x53bb9e2bb8f4d3b4, 0x8640fd4c4f9282a7, 0x4bc0259089155843, 0x1dbc64a599d77ad8, 0x8f8723800ef3a095, 0x3504d8e863ab47c2, 0x73f4878f4663b74b, \
+  0xe93ee83b5fee21e7, 0x2a6f77bf2055d65b, 0x9c5a023c1d0ed434, 0x871c7942c4de7e53, 0x38640fc4b7470573, 0xa701df8968a902a8, 0x2fcbe12a5408186b, \
+  0x3f4f2f7e900912bf, 0xb75b72131bec7638, 0x6341663319f1d2c6, 0x161bb44067532fed, 0xb0e3f0c3fb819e20, 0x9c98dfe1909ca585, 0xd708fb270084b444, \
+  0xbb7dbf1d4abcccc9, 0xd6ff3f21ddb59c00, 0x727204b85c2dc973, 0xd7052d168bc7886e, 0x3bec543c12101eae, 0x9a294e70e828e87c, 0xaa84e4562ec541c3, \
+  0x9e4e24e61520b00e, 0x82c9ed484a0e6eeb, 0x64ebe7be3a2aeb9a, 0xf8041ce67b3ed0a3, 0xddeee0a3e1c887f7, 0x4f1c4cb4b4afb4bb, 0x1082b0854f044848, \
+  0x97cbfed164ae57bb, 0x48a86abe9df1e932, 0x524e1488564e4464, 0x6e5a3593a9f6c661, 0xd1f3a42256ae8d6f, 0xa1a1465d2e97fd89, 0xf467e9fa7e99ffc2, \
+  0x546dfd04d193dbf6, 0xda46fd7eb43be975, 0x2e2e2dba1bf7676f, 0xbdfa8d0dfcd66b46, 0x385384ff08d95215, 0xdd7a0949496dd03a, 0x639954077c7e570a, \
+  0x654caa72d61e6a85, 0x0af1db011dcc2a40, 0x88a71389c2270b30, 0xf1ffb88e7a3a3477, 0x3289a19a8c616b47, 0x231c4dc6ad61df09, 0x5cfc6693ddc3d149, \
+  0xfcbdbc76c4cc355f, 0xbf5faf8e9cbcbca1, 0x8b6e8a9441f73c41, 0x127260a65501663f, 0x293af8027cd53311, 0xfc7c4196138eaae1, 0x9832d178b065e2fe, \
+  0x0998ec72489a693c, 0x615f3cf9c13741f0, 0xb3b2c749bdcdcd29, 0x979ce36c45f1e873, 0x6c373c453937b630, 0x047ef73da98870d8, 0x0892bf4167df8f07, \
+  0xcd29988193930fb0, 0x5968ef0b0bbe7e4f, 0x1c1e9df4d611f3c8, 0x225171f8d8c8622d, 0x02082489c6a3d189, 0xb93c84f992498c9c, 0x8f47fd8a84866fd3, \
+  0x54509d15d185a31c, 0x8058bbd141c7eddd, 0xc5c825648a805815, 0x0e2e601566cac99a, 0x55c63e390b0d28d7, 0x29631188ec9887df, 0x0d1c8c8822a2a289, \
+  0x696198304c61b551, 0xe882dadac02d3fe8, 0x83817efec4eff9fc, 0xd5027770bd6bb960, 0x248aa0b9431578f0, 0xa41022dcd025ea4c, 0x021c7e05f00b1a7b, \
+  0x4cd86e3644880602, 0x2d819630f1bac5ab, 0x9d3c62c0091ab65b, 0xac2e3ba013e3e237, 0x8a387de386ade3fe, 0x71ef9503c89ca1fb, 0x25c3aa725d414b02, \
+  0x2e17772dd594b09d, 0x8759436ad7c7a45c, 0xb0ac747da4e4811f, 0xaf5ea112463a17f0, 0x6eb7023d1e8f7da7, 0xd060ba92d93f693d, 0x66fae128c9e021c0, \
+  0x6e2f8ddf2a26bd05, 0xf8e0bc9a52afd021, 0x28ef16ed76bb9263, 0x3e9be0ab3b6601a9, 0x8f8e4bb94871236a, 0xccdc0225ce213f1f, 0x89c2a372b2b283cd, \
+  0xca89ae12df738d54, 0x02bb6ca0858ef113, 0x10fce1e60c7e3693, 0x3489c4fe7442343a, 0x8f7bbddb5271d421, 0x7b33981af57abfd8, 0x7782af962b69481e, \
+  0xb00a5db2a26b84c2, 0xadf0091ac6983c24, 0xefa7a3179018f097, 0x14498f16de3f8fec, 0xd909aff8282f1090, 0xf403feff61d36773, 0xa5b2c39f67c3710d, \
+  0x2e5a1c3b8baba12b, 0xfe5664d30a310f5c, 0xce6af25e788356f8, 0x738c07ae0cb573f9, 0x09ed7374151702c1, 0x79293e084cd75959, 0x71eddcf49161e102, \
+  0x435a7be3232fb4f1, 0xc5a38cefd2087790, 0x0aa5f895fdc7971b, 0x1738b59c08bae5f3, 0xa9fa4b1a83b67558, 0x323c8525a102bd2e, 0x8970f7e497e2f0d4, \
+  0x89188ade8c7cabac, 0x33779c4968e36362, 0xdbddea09fb5bad1f, 0x5b3af340c85ee507, 0x2cf60e462e160fa1, 0x871ddddd1c3e1d1a, 0xd11db56fa295da56, \
+  0xb213bdd0741b1739, 0x0f506c9c3ff1d5c6, 0x1550efc3fe4ca15b, 0x50114967b8a7e61a, 0x61717c0a16773887, 0xf2414d4fc0a387e4, 0x92c7c9623ebec681, \
+  0x8de7d5d2c856b855, 0xb86f45afd339bd03, 0xee107e26bde9c940, 0x400a258a4560da68, 0x008254bdefbd2a40, 0xbc320e4f34c7254f, 0xf3e2fbe64654f91b, \
+  0x5c9e17dc2f7cb970, 0x8263a8747ed06b49, 0x6afe259b7e75e295, 0xad08d6cee90e1efd, 0x6c8447072b23c07c, 0xd6203ad7b731c56d, 0x75906c6c06e343a6, \
+  0xd6b2367a2ec81e8f, 0x05f0cec5d29c1a68, 0x2312c0f4edec19dd, 0x438c92aa270c2080, 0x802ed70f01979a50, 0x67f7504ee02319c2, 0x85c5c83844793aee, \
+  0x4296cfbff846f913, 0x8be61fda8d8bede9, 0xfd3e9a6f25aebfc3, 0xf345f44aaff66171, 0x3e8caad1cc0c5523, 0xc50a9b392ed0939b, 0x7db25d3b34a09327, \
+  0x3851b854637935c2, 0x680592c6725b6ca4, 0x7fead24bb1a9f9ce, 0x9d04c466236dad1c, 0x708de36a0175f03c, 0x20044d82635fd3fc, 0x6d7787b44b518fed, \
+  0x4e239b7c6bedfa4e, 0x1a384894dc4e1d38, 0xd3eb391b4cfe3cff, 0x4d5c3e010c0313b1, 0x234e10b84f215b61, 0x11f9c4eb20986e67, 0xf10e4e290526730e, \
+  0x787cacaae5e2fc54, 0xb7a3e200e7c59ae7, 0x71482a39f11553ab, 0x9801ffe38c68708a, 0x0082cc0718851f3b, 0xae444e4549000000, 0x0000000000826042
+#define ICON_128 \
+  0x0a1a0a0d474e5089, 0x524448490d000000, 0x8000000080000000, 0x613ec30000000608, 0x414449ec150000cb, 0x1478795dedda7854, 0x7bce37debfafb655, \
+  0x77bd5d2407bcdef3, 0x0213df640900b236, 0x8bec8881b706a2c8, 0x0c03022220e82a2c, 0x4459444a880a224b, 0x882302088b0841d9, 0x2e1b82110210a0a0, \
+  0x1021312048492803, 0x554bd55dd53dde72, 0xbf7524bdbe93ba77, 0x3edce7baedc5a7ef, 0x618754f7397757e7, 0xbbe09fd672e050dc, 0x297079ecdbe1fbec, \
+  0x232ecb2821c11d7b, 0xc02b46413d4b81a8, 0x2db4536722fb30d9, 0xb378ce6c4d6d18da, 0xe1e7a1d21a19f7c0, 0x1d27aacb2801f662, 0x3f6b3cda049e1905, \
+  0x39e545108e7cca5c, 0x3af03a48eaca5fc7, 0x43219f04ec837c71, 0x9e89de977c3e411d, 0xce662e0bfeb34be3, 0x640b317035590b85, 0x81cfff916f3222f8, \
+  0x270fa9fbb8bfd4b2, 0xc85c13f606ca2f82, 0xf38f720b4dbe06fc, 0x0937198b82f5a42f, 0xb83c9ca15f8640bb, 0x09e3e937fe73ad69, 0x9be21f8640091a9b, \
+  0xce15ac3190b8068c, 0x2e97c4006d1900cf, 0x0610ee0953d2f82e, 0xaa6965f400368c81, 0xd2fbfb279c01d373, 0x010da3203584ebb4, 0x25dff9d8eb7c4a7d, \
+  0x6953715a695377fe, 0xf76bac9cd217f83a, 0x009767df26bf0338, 0x464e1a31cda7cef7, 0xaf1fbcced8fa055b, 0xdc9e74dd5a973a68, 0x5c155a5ce2eda328, \
+  0xccb29fd3c4abf98e, 0x99de0e2dbd3a1d1b, 0xa7f70a141a9e15db, 0x6a21110746312019, 0x8f9e0a34e941d8e8, 0x222064573ac5c912, 0xb2030b5ddc90d543, \
+  0x34bed8674c7d300c, 0x7048e6d89a7eae06, 0x4f5fd3d4be5a5cef, 0x8de192a71fc09e00, 0x49d972a416105119, 0x773ac0e9148804d2, 0x15dec030cbf446c8, \
+  0x4a494750fb29e031, 0xa9fe562d65885c1d, 0xdcaec2dd7ca53de3, 0x3c008278e72ee693, 0x205b5623262a7470, 0xf2495340205cfa01, 0x27d513402973a6fe, \
+  0x629ddbb06e686112, 0xb1e0041a3eb58026, 0x20ea2f6da037496d, 0xc81b924afd6f373e, 0xe2012c7950b400b0, 0x48b9e0a439a96aba, 0x3eb10fa5a3ac4e91, \
+  0x37247d19b4d02bbf, 0x389250307fe46940, 0x036cc1e26803fc98, 0x89d221173c146755, 0x01e8efce22753475, 0x97dc925013476db4, 0xa92ce9bf293677b9, \
+  0x23823be9934584a0, 0x452720104f5e8d80, 0x938af71b476d3407, 0x4d9d35ef3fe430e6, 0x4eea3893f5f81a02, 0x800827b75ac01330, 0xda3f65a068aad7f8, \
+  0x084749c54d33df40, 0x0219ee1b3e160680, 0xe84f3ac6e910894c, 0x00f3f65a0069edce, 0x271535942402108e, 0x40221ed5e8840d02, 0xe2374279d63748b8, \
+  0x48ba4365a058c1ca, 0x9d3754274e9a6328, 0xda20fcbe3370ff21, 0x93dfa36008e00e63, 0x21b0d00bb4b9d804, 0x8012674d33df1075, 0xac0130f48ece5606, \
+  0x0284c63300927bf5, 0x0340008e06d23b2d, 0xc393008e78870713, 0xef1ffa53ceb1fa45, 0x80420da4765a0063, 0x120f3a190181a078, 0x7f4a79d63f48b3a0, \
+  0xa83691d96816924e, 0x2010ddb687b52011, 0x0e3af804c7ed4226, 0xd80259ed4c2a2068, 0xd0252ab40124f7e8, 0x8ca78023506d23b2, 0xee012df840040bef, \
+  0xe7e349e0340b157d, 0xec9e758fd2261b3f, 0x76804c86d23b2d03, 0x613c06803d53804f, 0x176d62700c0321f4, 0xc3ac7e9118f3e3f8, 0x4a00433deafaf2cf, \
+  0xfd13c025bf0da476, 0xe04807b065f74e0d, 0xb680681dd93804bf, 0x2317d0b28bae4fc1, 0x009d4bde1d7307d1, 0x5b804b7e1b48ec94, 0xdd43ca97dd3b469f, \
+  0x82e497c025d80264, 0x2be3fbcfdc1ba802, 0x37d0052543200420, 0xa0132057c7f77fb8, 0x005297320be013dd, 0x32057c7f79fb8375, 0x1a03744e013dda01, \
+  0x40af8fef3f706ea0, 0x40aef1c027bb4026, 0x15f1fde7ee0dd403, 0xcf8047b0c8021bb4, 0x7ea50027500d00bb, 0x3804f76804c837b7, 0xfa94009d40340516, \
+  0x244026401320dedd, 0x0370ca44027d00d0, 0x1368068122cfc698, 0x2201081bdbbf5680, 0x1b86422013e80680, 0x9d401417251e34c0, 0x1d7c7f6aebd25e00, \
+  0xee0df40340e10084, 0x34c1d7c7f6aebd1d, 0x5ee0dd401417211e, 0x00841d7c7f6aebd2, 0x7a3bdc1be806819d, 0x94fc6983af8fed5d, 0xaf497b837500505c, \
+  0x0184021075f1fdab, 0xdabaf477b837d00d, 0x41722ff8d3075f1f, 0xf6aebd25ee0dd401, 0x284026401321d7c7, 0xabaf477b837d00d0, 0x05c9878d3075f1fd, \
+  0xdabaf497b8375005, 0x00d0084021075f1f, 0xf1fdabaf477b837d, 0x500505c8878d3075, 0x7b1fdabaf497b837, 0xa0eb7ad7041453b8, 0x312ed4f7bb3a6ffc, \
+  0x0847cb40f4a78dc0, 0xf706fa01a0608042, 0x1061f0d3fa575e8e, 0xe8832add41d48c54, 0xc7412570f40b5bb3, 0xb1cafb648346f6e1, 0xfcb404147eee7bc6, \
+  0xdd401417241e34c4, 0x56ea7f4aebd25ee0, 0xfc97a69cde073818, 0xec18d7ea01a57ebc, 0x7361a0837bbb977e, 0x1500108211f2d010, 0xaebd1dee0df41fb8, \
+  0x6365a00607f6e7f6, 0x00505c84fc698077, 0x1914ee7f69fb8375, 0x2bed43d0add45238, 0x3ac6bc08cb39b87a, 0xa37b776db1ef0cfc, 0x7bbbebb9ebe66a1e, \
+  0x2113f16e0ddb3dc9, 0xbbdc1be83f720a00, 0x0d08aac1506299fd, 0x864f5fb3fa0eb364, 0x9862a0e87fe0e278, 0x39bf79856a66ae0e, 0xfadb5c75c315bde0, \
+  0xf6f6d8d278a87ab5, 0x1fd7075dff541d7a, 0x0603ddcc4fc5b9d1, 0xfa7f66f004da01a0, 0x456b478ea38294a9, 0xc431ca87a75fa9fd, 0xaaa459bc3bcee989, \
+  0x3d9df64e5abef7e1, 0x089f8b77a6d8687a, 0xde009f41fb905001, 0xd1c3804cd2b64feb, 0x93c2752b753fa11a, 0xe8d611094315134a, 0x029cad009927e2dc, \
+  0xfae12b521e190932, 0x2d3cf28b6f1df4e3, 0x40113f6011d6ba47, 0x3ff9fd0be009d401, 0x75fc9d54d4c3f216, 0x412981ae11bc2d77, 0xd0c16475d1ea6e2a, \
+  0xaad10c250ac90951, 0x85ac98dc0d48fde0, 0x01bf5aef856b1fbb, 0x804b7e2eca75a189, 0xbaf782fba71aedf2, 0xe9226b0b03b2bf5b, 0x3bd38c0d776cff39, \
+  0xe83e19081375a7f7, 0x553550b47bbb86a3, 0x124e34f22a3dadcb, 0x04da0cdc7b1363e0, 0xbde0bee9dab962f8, 0xc9e30949d411d12d, 0xa7903aebe6068f50, \
+  0xa51bae681ee8259e, 0xe4729016b209c153, 0x04c3510ccc0d28a6, 0x80b328118d11e722, 0x082cdba43dc51c8c, 0x1263dd2fa6ca8155, 0x3369b4c1078791e0, \
+  0x55ff20a0d78295e0, 0x50b1e7bab1cf48c8, 0x0b55357992637c25, 0x12df8db59a697677, 0x2dfcbee9ca97af20, 0xeffa9c9b0e3a65bb, 0x89df9d1807842d78, \
+  0x889c2c4e90deea40, 0xdb0538ed87143b31, 0x987b4a2109478eac, 0xa03e7e5ba4380fd7, 0xaf600ffdff7c2e7f, 0x11f7667a1070381c, 0x1a824ce164088fee, \
+  0x3eeee61b673a272a, 0x706df444f00a12c2, 0x2eed41532c4e128e, 0xd9f73522adff48b5, 0x7cb3ce8d932d9ea0, 0xcefce4c1d7d1712a, 0x6bb025e2f1605d61, \
+  0x06d0947436181ed7, 0x5ac29034dd83e5e7, 0x8783790491ed8acb, 0x2f69c5e17359ecc2, 0x1cc6ad060e8f63c3, 0x3bb484fae4208eb6, 0xf7faf9e39c7be645, \
+  0x16f37996ce0fbed6, 0x50ecd42c0d32ed08, 0x73216c80ffa8b609, 0x4d7e4ed2daf01c35, 0xb1fa44a8c68b1e00, 0x212f4e259f72b5ae, 0xc47ce0b5089ae74f, \
+  0xe8f47f8cad6b55ea, 0x383cb1e84b7fd267, 0xda2a2b4ebb53f87c, 0x12d4b11fc651510d, 0x6d369b354c5a27c7, 0xfb423be1614b5701, 0x8f304e549b662969, \
+  0x23088f804d6d784c, 0xe912ad1804a3c028, 0x9d38b9c6c8773ac7, 0x5b93e0e72699d13c, 0xeb37747e322f5f5f, 0x9ca73acd76b1923f, 0x807bd3e84de6f376, \
+  0x4e265a5a251c5b55, 0x768c338ff7e8567c, 0xcd3224d58b242ba9, 0x513b6b04c6e0ebc4, 0x1f58041b6d9a8023, 0xa5fdc6f1707a7c69, 0x641c1f0d24c7dcd0, \
+  0xbeaf810da74d2d7c, 0x41555555a725dafa, 0x2cefa0ded73a6262, 0x4e0572b95cbe3049, 0xd9cfe173f0e33e9f, 0xca6da336c3415675, 0x04b64be6e3df8cf3, \
+  0xf5982a20282e4bd8, 0x2c0083bbf46c012c, 0xc168171ac595ead9, 0x8c8be7e60b758c9d, 0x1c8e6d0b3f4fd3fe, 0x5f53a9ee4f45acf9, 0x9f2a97cab26e8719, \
+  0x9e826909890e3b1f, 0x24976565003cfbfb, 0x6f4f773c7a331def, 0xdc7b3868472a12a5, 0x513b6255ba826b21, 0x620027ff576a4023, 0xb4a79b478e12b06a, \
+  0xf6e1fe0c8b0f0783, 0xa1d37b2faf67dc9d, 0xed76b847e1f87f93, 0x2e1a7f8fc7cfdd9a, 0x27f97cbfaa28b85c, 0xc4bb5d9a27c4ab50, 0xf08a35c16d87a372, \
+  0xefb55f6b79096d67, 0xff40d0151ecee627, 0x1fa4529460120f24, 0x3dc500e3172b5aeb, 0xd9ce13266e1850d4, 0xb93db933e9a5e5b6, 0x0523a1d0c42382bd, \
+  0xc6efbc964e269319, 0xb30de44ff5921b8d, 0xcb7213308c2a883a, 0xb3f3fe435b926de6, 0xdb0d03472d716764, 0x1726ecee627e9295, 0xb004b3d2ae74f014, \
+  0x55c6b064021adfd1, 0x185af1413c9aae79, 0x3a4964a6a5c88a6f, 0x552028dcfeaf77a8, 0x2b158ea490e4f93e, 0x64bdb6103ebd3a56, 0x1f193b43e6afc21d, \
+  0x122750ed59de77b0, 0x1a89fb4896051b80, 0x3028049fea9bde01, 0x51164853a831f6c5, 0x29b9e00ed3248048, 0xdadabf0b849d2553, 0x36c2353535f5443f, \
+  0x8ebc4493c244810f, 0x7f2c6f008a718c8a, 0x225d709a07cf684b, 0xb66d44bb9deae1fc, 0xbfdb7005356ed96e, 0x282e45d8043b6af1, 0x14a9180483d0b4a0, \
+  0x3124e010d6bac7e9, 0x6cce21f81ab1b7f6, 0xf27d8c89361b0dec, 0xe74971f0381829e4, 0x51cddb42f3ccfb3d, 0x7a93af88a061e746, 0x4102ff3fcfcb2d7a, \
+  0xa7e674c3ef2be306, 0xa8a8a80a79a46d7f, 0xacfb98b45fcbb514, 0x0b5b2d759839804b, 0x543502cd42543e77, 0x989da34add40d48c, 0xb0bb921282e4453b, \
+  0x001296ee8d80239e, 0x8d6b87b189a3cff7, 0xce8b813f8b79cf4f, 0x9acc36f5bd6f2db6, 0xd43c3b7c81d24739, 0x14a719500e2a8cb1, 0xf4e4e5ea8bdbffdc, \
+  0x98c58e12a3a9f735, 0xd4b4fb634a39c5c3, 0x17adc06678f6c96c, 0x64efc5cd6f7ad6d4, 0x4c4ece5a83dbf394, 0xcf14d56168129143, 0x2385eeb148e16010, \
+  0xf82471885673275b, 0xb6cae2e2c4fcd626, 0xe67c56216a5eac60, 0x588e96bcc30ed0ac, 0x0b45954b04fcd9de, 0xf6e62eaefe72b15f, 0xdaa446a40ace2deb, \
+  0x4fad8297f3e15a9a, 0x154a5909539eab2b, 0xc49d86989d9cd5c3, 0x8abd0599b5509460, 0xbac6eb108e16093e, 0xb55740f3a1c3ca96, 0xe3e3eb1955f4b4f0, \
+  0xbd8c157e5f97e052, 0x9f67d8feae56f379, 0xde4126fd7eb11c8b, 0x11167c22c9d6b177, 0xf18886494f2fcbe2, 0xac442603eb474d33, 0xcf67b1d76f623d69, \
+  0x1cabc436fdec8247, 0xac59a8589bdb86a5, 0x09544ece5977ba84, 0xacb008ffc53d5880, 0xe6ceb71d18e4ff33, 0xbf42ad030181ee84, 0x6f9bc472297c4e27, \
+  0x7b8fe096c3cd10ac, 0x82b7d2e972db3ef1, 0x316a5c4ecd5d7dec, 0xd72fdfe8633bd872, 0x06b07cb7a1256078, 0x1579ac30bcdb78fe, 0xf586328c1883b009, \
+  0x04aba746c013e966, 0x270c350649b853c0, 0xaf1aff673258fff3, 0x5b5ec129c0800815, 0xa38c6b55aaefd0a9, 0x3e3cfc009252a046, 0x7ababadb5158c472, \
+  0x8a38fde1441e3641, 0x1f9d16f67eb69984, 0x38b3bd7bb4203bef, 0x679e503407b7e559, 0x959002452ed4175e, 0x085ba1606e546d21, 0x573ac4eb170c0245, \
+  0xaadc186f06926064, 0xa1928efc738ac595, 0x78fd91e425d9117b, 0x6c0535243839a54f, 0x00229013c859b8dc, 0x5c3b0f03e0f3ed9f, 0x0105a67239372e40, \
+  0x14b47150f98085ed, 0x51fca44931a108e9, 0x15029a82a41f5c0d, 0x02782c87f6e62767, 0x44a5953720295797, 0x28c64573ac3eb100, 0x5b004d2b2a566d8b, \
+  0xb73fb84082a56df0, 0x09190417e55b8bdd, 0xdc073982a9244180, 0x309913b56d54270e, 0x2f5badd7fbc919e1, 0x439f3916a11853dc, 0xede7bf18c62a168a, \
+  0x0b93b7b7313b46cd, 0xac0c221664f5620f, 0x700255c7a36009fb, 0xbe60d40e6b588f7f, 0xa437929bd004737f, 0x9496261101fc7aa2, 0xb4f4e89fe2cb10f4, \
+  0x9e364d8b8d0e929e, 0xb4798d20fc9591e8, 0x4b030329a93ed3c1, 0x38bfb7694289f25c, 0xb32add40546fd405, 0x518785c8dbdb989d, 0xa610156365859eb5, \
+  0xc0eb130e16110f73, 0x03d97adcb4c8d6ba, 0xb70ed98cf2f5f29f, 0x350c2d658a47ef63, 0x74dce1c96d87153a, 0xcb6bdaf224996c3c, 0x3dc2a5d5f57def24, \
+  0x11a41f5eaa241d1b, 0xaf17c4b0042bc9d9, 0x29fb630b2270a028, 0x842c91090b1c4fa0, 0x4c8c922010af59eb, 0xc1c0504ff42c5149, 0x8fe0c4717e33e6ac, \
+  0xcfb9fbcf4e4aa566, 0x63108ff596241eff, 0x11908658aa47bc5b, 0xf4f8900f7699c929, 0x0c196b264ec85c32, 0x8afb6403c1b9e164, 0xd523959eb706d1c0, \
+  0x310c80556fd40262, 0x8d8600259aa9272a, 0x4f39c8423074051d, 0x1b8e045a6b1e5862, 0x83fd675eadb2413b, 0x85efbc979dcee757, 0x24a09ba17e725e17, \
+  0xb7ea64f7d5a06fa3, 0x9b67cadc22190b90, 0x9854beb88b7ec025, 0x38da4d815884eb18, 0x07d3476ef4c60e1f, 0x6cff3a49173ffe62, 0x13cc1c48c9c88971, \
+  0x80e21f7d7ecb93c0, 0xfeb09f73e7fc5587, 0x5c206361ec01329e, 0x307407c8217e6b4d, 0x9f737b32b2552b7c, 0xdf3d55c1b7cf90e3, 0xce6736a21db6fb6e, \
+  0x1eec32938d339b14, 0x2d9891a303eee116, 0x5349e9e5474e8b84, 0xc020b40cae3f9904, 0x9a23151243217266, 0xa9f10982b9f0075f, 0x01e2103ef7b3dbd2, \
+  0xdad310ce80c01bb8, 0x6d45ababab08f301, 0xb98aa61677982330, 0x34eb732f219e60a3, 0x16b700e0099477f3, 0x428ea20be00d3f35, 0xf9f6c7c3d83058c2, \
+  0x86a5ed0b46040e44, 0xc674e8a6b45ddbd9, 0x402668109c2bd19f, 0x03eb07619040a6dd, 0x38fbe069e3965ae0, 0x6c3e1d868762772d, 0x484bb57c1eacddb4, \
+  0x475d832373843335, 0x1d9471265f1b3991, 0xf57121447cc16aec, 0x4eb991d4c8efe69f, 0x98147e6ecf547d86, 0xaa4389306a073068, 0xa30bbf6fdbd07660, \
+  0x019b61c499253d47, 0xd71f39b73eef77b4, 0xc1a4898cbd199908, 0x327ef8402f78dc2c, 0x7d9a690f6fc09c01, 0x5a232190c0279b85, 0xb673fdbf062428ec, \
+  0xd17114763b023be0, 0x1371b8c1e7b3d9c8, 0x469300b947a1f721, 0x77f5a668fe24ce2d, 0xd5f52602e74af463, 0x2abe30835704ba3f, 0xe1a8bb3b0940323f, \
+  0x9520f4c153c77897, 0x8e4f93caf65ea9d3, 0x77bb248fc4c07870, 0xff9d824204cee5ef, 0x179b075b6af86ceb, 0x41b630f74cf7d15b, 0xc61febf8f97d8026, \
+  0x260461a1d3ad411c, 0xa2e5325f2c52b866, 0xdc03e3ffb6c1647a, 0x031e035382849867, 0x19e25c5935377d4b, 0x7a60abd08d80a600, 0x5e9261a986961ab0, \
+  0x06b459f055833309, 0x99efa049efc4e8c6, 0xf2c7004cb54568ec, 0xe4f87b1d898be431, 0x084c413bfc1a320c, 0x3b9bb7347433dbcc, 0xfd7ca8e350773e77, \
+  0x47d36f88d32e69f5, 0x6f83efb9a11f7c65, 0xc4d26ea1d141e322, 0xb6af70527646bec4, 0x475bf4436cf1bfe3, 0x659f8a0983ccf7c4, 0x22e015df1f273802, \
+  0xde19ed2d17c6f17a, 0x29ac3b9a22217cea, 0xedf058df0dcf3929, 0xef79674a30269c1f, 0x42ac6a747fbca623, 0x4e23c7f010731fac, 0x006a3efd1a3c7775, \
+  0xb4d4c88cb7ee57d7, 0x7d0259b5a4235221, 0xe009962c0b4a0ccf, 0xcb216ca6c1e9fcbc, 0x20921d536fff0135, 0x25cb59d1639785c5, 0xa87e606944b67832, \
+  0xc6ac42e1aa45361a, 0x2d5dd7e741969fa9, 0x3fd4999efa2f4a75, 0x21c7c9ae009975f0, 0xf8192da5c265a0fa, 0x2fb5aa1b8e21879f, 0x4fdec3e130ea4f07, \
+  0x07dacef9de0ab8c5, 0x0d869f7c1fcccf7d, 0xbd1e3e40b4026560, 0x56ed8025dad38e5e, 0x3c7c5cc88b3c1311, 0x392ba3b78f0e85a6, 0xe8ffa97029ac6e18, \
+  0xf4b06599fc8f05f3, 0x7cbce0099728aeea, 0x4ab165fe8f8c557c, 0xb83371ce44bd17ee, 0x338ae9358fca2745, 0x5c8ac75b820a4ae9, 0x3ef8cbe19cfa0fb6, \
+  0x61ff273802641b01, 0x26127c5532cd42d3, 0x3a24f255c286a694, 0xa71f6c04495b7a7e, 0xdb2e5beb7aad1111, 0x7fa3d660102e7d07, 0x09c0132b03b1deed, \
+  0x9a46b4d7c60151f9, 0x1eb4d8fa2818d5f6, 0x4898ff9501159ab8, 0x84a440043a20e486, 0xf5fee6e1e7a2e540, 0xda9fcca809e53e50, 0x76ffee62f0b0fb02, \
+  0x9911c56cb0cb2c65, 0x053a3bd5c7c9ae00, 0x7d39ae0e64550463, 0x5fca147a5b5b6b80, 0xdfcfed43d2570118, 0xc67cab2208f5ccae, 0x8ffbab78eca3f818, \
+  0x34fbdcfccb6c66be, 0x97ad00993dc55a61, 0x0e5c6f541f72735f, 0x4036079b845fbf75, 0x277880dae067bcc5, 0x0e9340b8251a6f9c, 0xf184a5be01dd934e, \
+  0x146987fe8ee59401, 0x2a918a9f7e3fe6f7, 0xf5b43b2739ccd7bb, 0x78bc42a26188f9f2, 0x9bd58b22e2ad587c, 0xc56aa18bb5aa84df, 0x821e63eff5c8233c, \
+  0x4236075b874daf1b, 0x331f47fd2a21f16d, 0xd5f2fea369eacaf6, 0x1f275a01328d9dd1, 0xe34423423779fadf, 0xa235158fa7ffa57c, 0x69e3fe6b6547198f, \
+  0xe4c6d009971c2f97, 0x4bce2eb60278be5f, 0x719b8c965b299c66, 0xbf2236c06c92fcab, 0x74dc64bed805daea, 0xb293ecf57bb295c6, 0xf75385edfc86db01, \
+  0xcbd79b8248292d31, 0xd15df47ca9f90764, 0x2db6535a671f2fbb, 0x83b233a7f57f949f, 0x6d829ddf2ffe4cfc, 0x16b651dc602c27cb, 0x3b27515c292c7b0c, \
+  0x6fd4567427e43fc8, 0xed4cb3b8c39c182b, 0x0dbb4eace8e7fcc3, 0x47ca6f907649b64a, 0xc57d17b4eeca8cdf, 0x383f49fe06732ad0, 0x83b2c8477374e025, \
+  0x8c90c2c81d5f273c, 0xe5e553c61be8e380, 0xe514076646121d81, 0x41d95902ab960744, 0x5816e9cf368f961e, 0xc73fc0d66bb07c41, 0x67fe62f62f2cde32, \
+  0x380f4c9e334ebf72, 0x8a6ecf7df81f1b9a, 0x295c55369fb3b2ca, 0x4bc368f94ad00995, 0xb45b68a6d09a4725, 0xfddf0eee6d1ada31, 0x64ae58e59d1cdf3f, \
+  0x4e4549000000002b, 0x000000826042ae44
+#define ICON_256 \
+  0x0a1a0a0d474e5089, 0x524448490d000000, 0x0001000000010000, 0xa8725c0000000608, 0x4144493d2b000066, 0x5478077dedda7854, 0x73efffe7dcf6b755, \
+  0x47ef77ee7deffdef, 0x4812348490a7a642, 0x904104def426a123, 0x822a220208202022, 0x220a2ba3f148a222, 0x45014441749a4d20, 0x2053f1011435288a, \
+  0x5eff5944509250d4, 0xcfb3267399924c93, 0x861f79e7ed667df4, 0x3df7acebdace7324, 0x73817004d1adaebb, 0xce9c1db73a70d139, 0x779f622ee4ce1979, \
+  0x1d70c2fc308f7fb1, 0x58c0ffc1020234ce, 0x645d18d291e4c4b4, 0x6b0c62da8db3d989, 0xce168e42fd9070a8, 0x716bbd1b9f8074e4, 0x55045814c546e9e2, \
+  0x34686112a2a374e0, 0x250fd6ce1edbfd89, 0x5317fce44fe923c6, 0x0c731f672a707eca, 0x7c37cc4b03410810, 0xfe23e08ffecf7e06, 0x273017f1193539cf, \
+  0x19b71c8210305214, 0x33fc4fd42720e60f, 0x2743d3376558f539, 0x2a23919b055b6410, 0x6ffc6f66b6e7e37c, 0x395c603c081321e9, 0x3f5b3fc4f8a5b0d3, \
+  0x81010ab2f673f581, 0x0121c61dc60a5040, 0x29c364e1bffb5f89, 0x8100d66b11e73270, 0x270d93a1c8117040, 0x4ff90627ffb4e5c3, 0x23c3d1cfa331a6e5, \
+  0x815b90e7042a3c10, 0x1474330bfcd07c4b, 0xde081181e83fab53, 0xb5c891c356e40110, 0x54e0c3b52fff22c0, 0xde08102038cced83, 0xe62c805ce31ae306, \
+  0x100322e994c09fa9, 0x90efe1af211f0408, 0xcdfafdfdcfd13757, 0x7e081081e9b73199, 0xff21fe86c1c66dc1, 0x43d27f0198bd06c9, 0xa0d790078afc1020, \
+  0x39107f579fc96faf, 0xa7fd412ea408409e, 0xecdd86d7afecd47d, 0x04021020403aa62f, 0xf26de768623c1a27, 0x08138727dd9bb0e7, 0x97a67ea270fb8901, \
+  0x2eff9bd91375fd9a, 0x9380dc6808409939, 0xd87fe3ac9d3c9275, 0xba11040973902f85, 0xebff7ab1c3cff503, 0x040fedec95feb9c9, 0xfc8a7ace30104102, \
+  0x4102040fa89f1e7d, 0xaccbf41cdd77202c, 0x441024ce48542ec2, 0x65c4272670bbbd44, 0x44e445fd44ebf801, 0xfb7b5d87205c4102, 0x04080414c397af1f, \
+  0x130ac6ecbc80d882, 0x4f7563e3dbff447a, 0x041020402ece3e3f, 0x2fc3ff9a0053dd47, 0x0811a721f4eac700, 0xe3c7b13b9a7201ea, 0xdf7eb3b304cef563, \
+  0x77a2c2a7167b0599, 0x6661a1e3e7cde192, 0x04d631219b246404, 0x057bd15484036691, 0xc42456feeb79f6bc, 0x8c355a1996bb2118, 0x62dd4183575aa782, \
+  0x44e8da61d5fe95e0, 0x87503c285493faf8, 0x912b9e8b581a2548, 0x100c9ac0eecb1c08, 0x959f3e0b3fb3b82c, 0xe169ba858e9ec302, 0x02c7304ebc19d060, \
+  0xdc88abecbfb367c0, 0x99ac1c5fb97808ac, 0x14c10da9bf970291, 0x15385bb2f202a233, 0xe388eed5fb14a600, 0x36d0892bc661d3eb, 0xd800a224c8203237, \
+  0x4d41fcd8488365a3, 0x23272ecea3405a22, 0xf8ad40004c3959ff, 0x90111bab341a6561, 0xd5023d670008b204, 0x58993e198a66447e, 0xd68e0322471cd403, \
+  0x22eeac7fef3c72cd, 0xb6784ccee2fa5635, 0x60022d4713404c4b, 0x01323c98466af545, 0x20200bc4459b7c6e, 0xf3ff9347fedfe5c7, 0x80eac7c7a2ecd1f1, \
+  0xc68713f7fac8505a, 0xeaf8004caf5fb5f9, 0x03d341c0ac5d4225, 0xee3825714d41522b, 0x5ff359957fb4a1c2, 0x0667717a2a9a9ba7, 0x0a3516450b30d7a4, \
+  0x0be449afde5b1580, 0x68eff074bf40e010, 0x9f5c9c06a00cf59d, 0xf5bc248d12ca996e, 0x02484f1f10005113, 0xf95d2f58e098c4b5, 0xc0ee543503ceb477, \
+  0x88248419370854f2, 0x2264d4d9f10005da, 0xbbfce42e1f71ffa0, 0x6e65b62a0abfe8ed, 0x3880020c11c9a14d, 0xe72067e8488d2ebe, 0x7c7f8d668fff47cb, \
+  0xc2a9b5b1c6441b34, 0x66b3d7a2aeb78313, 0xc7a209977d6e0982, 0x0ffff797ce40c89c, 0x6042fd847c7aed67, 0xaeb38005e155d2e0, 0x882459b9d113d7a2, \
+  0xffbcbe718342731e, 0x7b7995c881fb247f, 0x80024c11482a9c68, 0x943fe8889e2a3a98, 0x572259dad1c0038c, 0xd82210d5549ad8e4, 0xe8c88333bf910004, \
+  0xcfab387035f72027, 0x8d353a2a205923e3, 0x024d59d5f0009152, 0x44fe39103885e930, 0xf1ace1d7f35f7206, 0x91553486f4e056a2, 0x6448d22620051821, \
+  0xaa7ebf9afb9013f4, 0x2311102ce1f1f2bd, 0xadeb38004ba8c57b, 0xa201ab4f56233aa6, 0xf348b00260c8a0c6, 0xe6fe3444dbdaa7f8, 0xa005582111d50cee, \
+  0xb8c03fa42208bd45, 0x10067ef6b87c79af, 0xf000a1578e5f330d, 0x91da5c46f56d5dd5, 0x04cfd8e0a1c62206, 0x6ea8d7c688b4f320, 0x224ccfd611500122, \
+  0x700bb1a7991cfa42, 0xaa29a5c1c2440185, 0xd7f758d5fd6f0124, 0x5c02a8716882c7fa, 0x3fc33440f9900261, 0xa93432a002409b18, 0xa01f3239f4844e13, \
+  0xa54a39d018688000, 0x511dd6357f57c002, 0x43228f1888067dfc, 0xa80091324b480148, 0x009252264c2edf10, 0x0096a9a75feb8e54, 0xa44eac5f53002ec1, \
+  0x84083ec8fc00b9f4, 0x7d380057a86b736d, 0xa20d1ae90ffad6a0, 0x5dfac00260e8a3c5, 0x00162ab1a19de102, 0x46dabdfeb5a81f3e, 0x0013843a28f16882, \
+  0x43a1e80092000eb5, 0xe8e54009252208e3, 0x6ff5a54004922ade, 0x0e005cfa52266d9c, 0xf570c34da1020fb1, 0xdaff5ad40fa7000a, 0x1307451e2d106629, \
+  0x2acc330d09107480, 0xf1feb5a81f3e0016, 0x7087451e2d1006d1, 0x69500124689a9002, 0x27001200123a8dfd, 0xfeb4a80090308e88, 0xe0a0015208407c4a, \
+  0xfd7f00283c101f27, 0x3e4fc1cd41220e90, 0x00983a28f16883d0, 0x0f93f077504881a4, 0x02400241d1478b44, 0x0240024002400240, 0x7d9070029c100240, \
+  0xa2fd31f80b6a0810, 0x0d497070f149b3e1, 0xbbf077e2dfe01f6e, 0x307451e2c10013aa, 0xef4096a091054801, 0xdb764c6c2e0234d2, 0x20047a96bc0d781f, \
+  0x5d01f8009043e095, 0x445add2fdc78479b, 0x6fc0440048100090, 0x0926bc17ee3c525b, 0x041f601c00b94100, 0xd78c446d3e01e882, 0x4412b9f89879337c, \
+  0x8816a004c1d1478b, 0x5e49b5e7fc03d104, 0x80102a49d5c9cdf3, 0xb8c7c004821f045a, 0x35b4b9be6bd93dba, 0x01ac100240800499, 0x024087f926bbb85e, \
+  0x132821fe4e01cc10, 0xe01f08244135fd80, 0x120b6087fabf1fe4, 0x1200120012001200, 0x1200120012001200, 0x8013208012001200, 0xf2700f841220297d, \
+  0x000905b043fd5f8f, 0x0009000900090009, 0x0009000900090009, 0x324009b040090009, 0x4fe3fc9c03f10488, 0xf67bebf9a16c10ff, 0xbf1fe4e01f082041, \
+  0x001200120b6087fa, 0x0012001200120012, 0x0012001200120012, 0x4035bd8013208012, 0xfabf1fe4e01f0824, 0x12001200120b6087, 0x02700a0012001200, \
+  0xc821000900090009, 0x0bc2091024bbe004, 0x00241ba826fe6080, 0x1200120012040024, 0x0009000900090200, 0xf88244112004d821, 0x7f340c0420489002, \
+  0x4005e104083ecb7d, 0x1200120dd4137f30, 0x0009000900090200, 0xf882440120054821, 0x7f340c0420409002, 0x8800ba20910049ee, 0x02400241ba826fe6, \
+  0x2001200120012040, 0x5f104883c400a904, 0x000901808409e200, 0xfb376005a8210009, 0xafab208017841020, 0x2400240f7043fdb7, 0x2400240024002400, \
+  0x2071002a41002400, 0xb7afaae0f00fc412, 0xb1773f9a0f7043fd, 0xfab20f00f841020f, 0x400240f7043fdb7a, 0x4002400240024002, 0x1d5002a410024002, \
+  0xf5f55c1e01f88244, 0x37e7f341ee087fb6, 0xac83c03e104083ec, 0x00903dc10ff6debe, 0x0090009000900090, 0xc400a90400900090, 0xbeab83c03f104882, \
+  0x9000903dc10ff6de, 0xcd7c00b504009000, 0xeac83c03e104083e, 0x000903dc10ff6deb, 0x0c400b7040090009, 0xebeab83c03f10488, 0x09000903dc10ff6d, \
+  0xf64ec00b50400900, 0x5f5641e01f082041, 0x4800481ee087fb6f, 0x41a2005b82004800, 0x6f5f55c1e01f8824, 0x004800481ee087fb, 0x0048004800480048, \
+  0x1f62be0053820048, 0xf5f5641e01f08204, 0xa0d52da3c15c7fb6, 0xd5c386e7e4046060, 0x6be5d2293850e1f6, 0x4550e3440d56583d, 0x03f103880ac00130, \
+  0x82b8ff6debeab83c, 0x19786652e022f7a2, 0x14a2db9fc3851bf2, 0x31cfc8289ae1e35d, 0xc688385db57fbe5b, 0xf684004800482b23, 0x489df0a123f7bdcf, \
+  0x0ef46f813f2363f8, 0x7dc9475e040011b7, 0x22b3c5222b6abcef, 0xe97c004800480049, 0x25a57849cb633b9f, 0x4bfb8113e0ef0b7b, 0x37f2abbd7bc86d22, \
+  0xdf5cb8d7e585bdf8, 0x83b002381105b8ac, 0xd5907807c208107d, 0x2deec9d6b9fe9bd7, 0x228bfbddfbc948ce, 0x011719dc047060a1, 0x7c1f1629728fac7f, \
+  0xd5c3c0462777091a, 0x200120ac8f1a2051, 0x97c016923fd61001, 0x220510028fd112e2, 0xdb7afaae0f00fc41, 0xec3be14046e6f73f, 0x40e58b441221be2d, \
+  0x21fed08009000900, 0xc208126cd8002bb8, 0xd821feafc7f93807, 0x79fed54004800482, 0xbb848ecdee023cb0, 0xdeb808d0d6e023e3, 0x6dab870c75ae1c23, \
+  0x686e5c3869a570cc, 0xfc33f2586fcd1f2e, 0xbf077e2dfe0dfe1d, 0x9eeb9222b078d78b, 0x78dd19165b8586b7, 0xc3cefdb26d1e1c26, 0x7120d0004d0322cf, \
+  0x214c7fb707807e20, 0x466aa8c3d26ce83a, 0x479d50d8806e15e8, 0x467ce9233368f3fc, 0xe2c96060a1c337d6, 0xdbbf7cc966594b9c, 0x670a0c176bc4d760, \
+  0x65112da3e7b92af7, 0xd345f7fb6a583c76, 0xcfc975b5777ecbc2, 0x00913e180f0d8cee, 0x70f555710cf80090, 0xd0cdd3e79496d522, 0xa2fa483fc9706f44, \
+  0xdb2b5d93db4deca9, 0x5e8df7bb05e7640b, 0x00565989ffbf6425, 0xf6734aecff94678a, 0xc10024002411edb3, 0x5a04b28da2b79fe5, 0x2808d6cff7e46497, \
+  0x7b26b3fb3701159e, 0x2ba6d001de923f5d, 0xe8c0b841c5964c4d, 0x6e151edfa272a6d1, 0xc0169808b99c0a11, 0x02e88205494ceda3, 0x25926490d9fecc10, \
+  0x5c3cff53b334e9cd, 0x781a695f3a696117, 0x63fe6d15b40477a4, 0x1a000989f2c0447d, 0x0ff5e08017c40e27, 0xd662fee7d6d8009f, 0x886170eccd801edf, \
+  0x21cdc331d415692f, 0x00489f1a04ba96e1, 0x84c55805defc0048, 0x97349597f73fdec1, 0x07a446e023bd2545, 0xcf8200480049c22b, 0x6db648ec1d10e63f, \
+  0xfcb6aa41354e1c05, 0x5e21fc6f65ae1e6f, 0xd6e19b64140fc11a, 0x04003c3cf835d670, 0x0017841020fb1b60, 0x2965a1e830b40ff2, 0x286cc3de7fca4322, \
+  0x2ce2bac00c1f63db, 0x100d0004c4f93f81, 0xf11ec7f9000be207, 0x621aa4d132b0f555, 0x300da2e334bace7f, 0xc9d00dc27d00d234, 0xd2693c0346568064, \
+  0x98065111fff67f43, 0x1ba1ada59d846b12, 0xf85fb32ae1e198cf, 0x63f457e002400244, 0x2f3f5bf626953884, 0x0c1ea37b742164cd, 0x930755549feaca21, \
+  0x49ddc335d5cf77d8, 0xd6b870c2dee0458e, 0xcf37b866b9f904c9, 0x7931afae2a20024c, 0x4480fc516d7837cd, 0x2597f13428c124f9, 0x0c8f8d4f776f2c98, \
+  0xc7f04cdde3862d67, 0x3e43314e178272a6, 0x7debc91728ce572e, 0x27bd730fc5840048, 0x7e83807c116d7800, 0x8b16c7e4db88a4df, 0xf00cb509872f88a7, \
+  0xd9514171c9094560, 0x2613dae0844a33bd, 0x410246ec17c00a0f, 0xbe6bd1ac6cf80174, 0x5dfcabdd72076bc1, 0xf83a5e687a612907, 0xfa0c4c997adece17, \
+  0xd82b80ecfd806eb2, 0x66f08ce2f304c35a, 0x237be92c8b9e118c, 0x5cf93eb06fcfb106, 0xae0fbbdc93cfbbf6, 0x11aafb6f0b31c45a, 0x4242df251f1c4eeb, \
+  0x18f80090cc54f051, 0xdaf06f9af06b3eef, 0xaa42deb34f4bacbe, 0xd900c62778268915, 0x035ebb3847c4c75a, 0xc02dd6538c3e1ebd, 0x6fca16ab541c4469, \
+  0x2855adc60e0f0a37, 0x6326b02e57ab3306, 0x7e4ca615d8ea7414, 0x91389c177afebe0f, 0xeef77b825d2e9707, 0x3399c1af57ab9603, 0xecce60fbbddec33f, \
+  0xa4dda743764ea1f7, 0x02446fc8fea5d5e9, 0xd6b050f463922c20, 0x5cb2675adcbf71e4, 0xe7a8b32718f557db, 0x5f9295aa9a79ac9f, 0xc6467684615fb5e9, \
+  0xeb777611964d353d, 0xc0f664964eaabd51, 0xb04b57446ba38416, 0xa0c50525744ada10, 0x3572f8da9581df5f, 0x3420024fecdc7f5b, 0x0b77a02b7cf7b506, \
+  0xfb91f92d48e1d6df, 0x604777e40ac6d109, 0xbe7831b60d570e0c, 0xd3af954bc855d83e, 0x9adf13fcdf8e11f3, 0x72b96ee0c5454504, 0x7de1dbdeef742ae5, \
+  0x53a58ed5d48a9666, 0x0b2645fdc2c49586, 0xa08143fb2b6004f8, 0xfce1ea9bdd57d496, 0xce746bc0fedba362, 0xa5ca6f475eb6fdf1, 0x5ebf9bc9c8cfa509, \
+  0x55a809eedf685cdd, 0x9f337c54dfe1d333, 0x38bb77934741334c, 0x982dd76d583aa131, 0x70ba8cccfe4f2314, 0xee7732e9e023a7f8, 0xbc7951edadf6873c, \
+  0x55d6584d3257bd14, 0x243f1e57a68b9f60, 0x62b00da7d8c67e00, 0x60fb7032cc0e018c, 0x3fdddabcef92acff, 0x9fbb9c39d1558736, 0xa21a37f4d8746b1c, \
+  0x916151409f05e3e0, 0x2842c7bddeefd04d, 0xc196e79ac1afbffb, 0xe68b5bc0d71364bd, 0xc361b0e9b4da616d, 0x7e49a598e4723826, 0xac20e0703875daed, \
+  0xa436f0984c0d6cfa, 0x4be20b3af4edaad6, 0x4bbefdc8ea170044, 0x1fa1d0e59bc0a7e7, 0xbf77bdecba46b921, 0x099f4a1bf24e38e0, 0x0242459440048cfe, \
+  0x65bf6c1f6e8900f9, 0x48fc90e0ce9ea198, 0x41b22bfce04d8774, 0xc0e07f5bf9d9b4ff, 0xeefd4571d8ec7021, 0xe30b9af4a88fcfa1, 0x4d66f3fa4c2b508d, \
+  0xc6c61e0e0a2f835b, 0x16f7074c31454a24, 0x18e3c732c1e26348, 0x038f001200123bf8, 0xd659c134d5f6c607, 0x9fc5772e34b7c01a, 0x5349dde00548abeb, \
+  0x1def79b9be3d069d, 0xf97cbf46f2dd5119, 0x8d093bcbcb24cbb2, 0x393add67bee0b71b, 0xe1f955f06df6fb70, 0xc03148cc76b24387, 0xc0801200124655c3, \
+  0x002a542e3f919683, 0x516afa0ae2dd6eb7, 0xee5f67abd1ef4ef1, 0xcc10ffdff794f1eb, 0x1cf9fd9cb087e726, 0xdeeca9f45e2cbaf8, 0xd1937ed3599d6b89, \
+  0x805d676d72e01769, 0x2002d5410222ec2d, 0x45460b3ab5d20fb0, 0x0ee3b45b2dec9b49, 0xd7179e38dacde6f8, 0xb442bd4bc5e2c247, 0x1bced6f2a9fc7f1f, \
+  0x75c86d8e0abf816f, 0xa28b89b264bf6ec1, 0x466237315cb84669, 0xc61c1a1f7bc1eac9, 0x0048ead060027092, 0x23e59adeef596c02, 0x3b1b8df6a5e34be7, \
+  0xbd9336e51bd83b9e, 0xbbd67738334e6e4f, 0x3bdeca57cbe5e06f, 0x6fdf7fbfdc16b131, 0x984d8916d369b002, 0xb02dee09a67cf94d, 0xc325b2a6fe828d8d, \
+  0xa2120049aa266765, 0xb6f1f9e6c9020048, 0xd66ffec568b866d3, 0xd2d131ec1dc8dfaf, 0x6c8cfa5a4d26af81, 0x79bcffb9271d5e63, 0x5f97d68a1ebe5df3, \
+  0x4ba585ce66b3057e, 0x4eba5d371b8dc057, 0x7cd65c2ec4b65a7a, 0x78272c6fe26b1dad, 0x598df90163b67bd1, 0x7d99b0026553612b, 0x4e00162a49590810, \
+  0xf536ed3bcd92041f, 0xcf9f9f93a45994b4, 0x48cddf25e7739647, 0x59592d5c6932e3af, 0x87f032baf7966df5, 0xe1b3e728215c09ad, 0x3c55deef7708bc2f, \
+  0xfd9094c496e9214e, 0x00c0b7b8f8db58ee, 0x1e118a70a119c777, 0x66801384963caeae, 0xd8016e0080127a99, 0xf20ee54c4a4f87ef, 0x9b1ba65db6ae56cf, \
+  0x726f3e6fe7fcff04, 0x8f86230dab01bae3, 0xf64faeab145df452, 0x1ba92856ec37ea70, 0x594617035fda734e, 0x093e35dab1fd0737, 0x681005a8725d0027, \
+  0xb01ad8b425d60063, 0xf20ee59e7d33fdff, 0x6c5fbbe6d57a5e97, 0xaf51a8f77eb7eedd, 0xbe8afdfbfef86c58, 0xa5a5df6e1743a1d7, 0xdb6bee3df1714166, \
+  0x5af0ab26a6e054cf, 0x104a9c00125d0406, 0xe9c005b8a95bfd08, 0xa621058239b24083, 0xfed2b1e9a741c6f5, 0x67d0382de1926e3f, 0x874d5ddd45be1efd, \
+  0xcb8fdf5c16aefb23, 0xdf2b67d319949595, 0xb5da5ac23eb1ca1d, 0x79737499fef924ed, 0xd8fe693e7295602b, 0x057ab3a230910064, 0x5dc573648107d780, \
+  0xefb7dbceecc8cf81, 0x74e2b09be3705700, 0x42160b05ff4dab9f, 0x3473496fe57acced, 0x963937e28cf9ecf4, 0x170768bdb92f178b, 0xc9d7d4423e658d47, \
+  0xe78f7dc66dcffbec, 0x1b0ab1fef92a1b9e, 0x7093e62a328f6e98, 0x8020048e97be3002, 0x326911fdbeb3face, 0x677eb5cf2c9400f9, 0xdff7f59314f794ca, \
+  0x0717b32a0b665a2f, 0xfd64807f7055bcd2, 0x3e1bb6b1a3ba5183, 0x0aa9866948d8617a, 0xca9570f015b132bb, 0x140802d44bf16005, 0xd9734ca5cf93317b, \
+  0xde5b32e3dffb3d6e, 0x617fb7b29cc67332, 0x5eedf77df222a161, 0xaefb719b1e60d2cb, 0x2d32df926e6e0ba7, 0xde468ecc84f2384d, 0x5dfbbe4b2f8be2f2, \
+  0x2a52df777fd5db4d, 0xa1f7908107d91b00, 0xcbb6be07d380058a, 0x32300d994ff9fac8, 0xb6f9fd63dac968ca, 0x2deb4c1382d96364, 0xc6e0ee35fa316449, \
+  0x29cffed9e77e3a66, 0xdf9372bf0b85df22, 0xb92cdc6e377a4b5b, 0xf54d067cf92653c7, 0xc657d5e5bc524dd2, 0x88a4c1dabd869d3a, 0x23a0c2220009c24f, \
+  0xd070f442a211f001, 0xd3aba8fd2607f92e, 0x968d8eff64aa2797, 0xb83b8ebd59ae4e0e, 0x3345c1df2c53e213, 0x3132d5a51cea064a, 0x25f664624803c2d1, \
+  0x180c0653cc9a5928, 0x6374f904e2c7b92c, 0xcfaed76acba97651, 0x73ee498783c19f7d, 0xeaf48fbdcb312640, 0x59f002d4b96e8016, 0x99afea6c8348a2f6, \
+  0xf4b2e56ad9360dd5, 0xefdbf6fca799dbe0, 0xae0a4a408dc7bf96, 0x4fc037a9a84d97cf, 0xfab972819cb2a6a9, 0xb1c7e423c6fcee77, 0xc4a5d2e7839cb907, \
+  0x23c5a4aa4d332ddc, 0x18860a644e424fb7, 0x4c3041f606c00815, 0x7f7f59c002a5567d, 0x73fb65a91c47fbef, 0xdd65bc3c45fb7a0c, 0x863d1e8cef96f5ba, \
+  0x9f34b0dfafd73bfb, 0xca26de0664638b25, 0x0447bfbbd3e9f564, 0x551ed7255d4e89e0, 0x4d37b8c76f67de4d, 0x1ecb2a331253bf6a, 0x8f2fac7f0cc4de4b, \
+  0x118afdb80619a2a7, 0xb1b69583c236df0a, 0xc004977aec00a424, 0xa3f601f6bda5c057, 0xcf29256dbe16e0dd, 0xe6f37efebc56f7ba, 0xd209f5fd79dfdcad, \
+  0x7b48c196f55575d5, 0x2b4c9471b7b3cf7b, 0xb23b705ab905b300, 0xff9be553877f15a3, 0x18e4785032452c98, 0x538ecc899924fdf7, 0x77ae9e24b0fbddb3, \
+  0xa16152e38a524935, 0x65f0012663110005, 0xd8c727b8698a8fe2, 0x8b70e4a0377165be, 0x28ecb30993736f09, 0xde20b01bcb939c1d, 0x3f0b9ec4b96f9a71, \
+  0x879e8341bf7dc45e, 0x4227e3f1800ccfbe, 0x3991199939ba27e7, 0x0c94cd58bd2640b3, 0x0938e518bc19d6b7, 0x6f2b9e2846319dc8, 0xc8780172a6fecdcb, \
+  0x1bea9ecde2220a9a, 0x60dcedbfbbade408, 0x92adbe991bf33897, 0x74fd3f61d3a57cb9, 0xe5bd696546493658, 0x5cf7dc3ee9fa7c6c, 0xf4e81ae7e712c9f4, \
+  0xcd2bfe8fda25730e, 0xaacfeffb055d8031, 0xfdb8266ef5f99d24, 0x9635814ce000bcba, 0xf800931ff3801584, 0xdbccbb7c82eda70b, 0x67a15c14f1f4f30d, \
+  0x998ff1fe5bcc12cd, 0x0259f9cd54bdfb92, 0xefb863c3c2950bf6, 0xac6693e6547a0789, 0xaedb71f901d674ab, 0xb4b784283c13725c, 0x3a6b6f8d725ed56e, \
+  0xe573c5fa9b15543e, 0x8002f8a300e6f145, 0xff563f800931aa78, 0x24e7091927959dc9, 0xa5bcd79b0b6a7597, 0x38e6adfb927eaf77, 0xf3da2424346707e5, \
+  0x6cc3bc648a96e29d, 0xbd636fba38338cb0, 0x53c064a18638bef4, 0xfbdf5a77ab4891b2, 0x1d4018dd9875314b, 0x9f0020afaf9bdc33, 0x6aea098be2820fb3, \
+  0x11e2369fdbd6f005, 0x001f664bd6c172d8, 0xc67d3e9cacaee8a6, 0xbc2e45c5bfc426f2, 0xc6238e39e7912e45, 0xe6f9bdeffb6234f1, 0xf2b3577d15b2b744, \
+  0x377d5dc2902dcafb, 0x6592c977df70166f, 0x3d34e143920b4f4e, 0x708d235b87a5583c, 0xc508d67cdc1329ed, 0xa440016849636cf3, 0x2026b57c0048e8c4, \
+  0x0db29ca6b1cf4f02, 0x77efeb452649f5b6, 0x6fe5b1e11109d8ec, 0x18a70213726f71c4, 0x2277ed9cf324b7ed, 0xf703bad36952da55, 0xdfa79a417e0c877d, \
+  0xde93ff2372c729c9, 0x3d6ea9e1c668a299, 0xedea9871c6d8d725, 0xb370628331650c97, 0x6f3b826d3fae11af, 0x0120df9b0023d41a, 0x864455fe56ca05f0, \
+  0xefcab815b63ed2b9, 0x5877dbed81deb7ad, 0x6bcb97aa7f7562d2, 0x87f0b8ac1aee2bf4, 0xb598ff5cfb4f80f7, 0x1e3bc41f3cac9dc7, 0xc8cacac90959c388, \
+  0x2cf0195c00394538, 0x7ddcbc63c233ebeb, 0x02a50dc35b9fea5b, 0x49d118e095058eb0, 0xfdbcbf5f5bc0221d, 0x074e000bda045665, 0xcba89e01e5bd2dca, \
+  0x5e3f5cee5eee7053, 0x92878c7d3322e801, 0xcbde9244d83c14f0, 0xe6413012b8a641c1, 0x763a5254c01c2334, 0xf57c91618d72527c, 0x9204282f180035c5, \
+  0x010aa77e4a6d42c5, 0x002489990752b3b8, 0xd6002672026e04de, 0x7d3fafca2191aee5, 0x48141414422e2cfa, 0x4d5abc00814ddbbe, 0x7bae1ed76bb00e3a, \
+  0xfcb31fa6c9436e63, 0x68f4c08decc9c7bd, 0xccd890ceb6104e4a, 0xdf74dcab3072541e, 0x02e55dd1b87a25fd, 0xc1e002474b323880, 0x336c964d122b5f34, \
+  0x6fb4a5d28de4d9b8, 0xbfff7cbd35fea0b1, 0x510a6a7fb020009c, 0xc9829e4c50f03cf6, 0x5b49942c0169dd34, 0xc64b835317f59bce, 0x8348cae24a566410, \
+  0xaad292a1e7311d4c, 0xbb9194646fea74a5, 0xfc9652e0999a57ae, 0xb580152c66182a73, 0x2d8baf2d8254a82c, 0x6a5b1db6f4f5bc02, 0xd1ff28e94fac8348, \
+  0xd770a5be0fb7be54, 0x1a6de0727af9dca0, 0xb7208e8487941be3, 0x43f8cf004cc94f22, 0x2566e20a67fbb34f, 0xfa704eacb59fdbc9, 0xd80054a73c1292df, \
+  0xd9b1a5701bac1be7, 0xb1658ce7cdd07a72, 0x9ec26a0756b079a4, 0x6f30bb7417083ac9, 0x7fb9bd998369bd1d, 0xe6f257107c637993, 0x58d8ad003f9d25fc, \
+  0x79e2cd8390d964c3, 0xbf2f2befbfb02571, 0x200e27bb650932e6, 0xb8f8dfe649596cb7, 0x92c604ce4889c964, 0x369a58a5e1c14bba, 0x7f6f273551f52569, \
+  0x659d6856662edcf6, 0xc97d232d03e8a19b, 0x754962493275aef7, 0x66310b533c388002, 0x3ffbfec00b80091d, 0xd41ecb90f6002c3d, 0x0159e0726e40efaf, \
+  0x2c2e37b9292716ce, 0xf911b2bf7fb82de2, 0x05ad22abcbbd3aba, 0x64ed3837e5cb21b3, 0x0cf8edb34cc5c3ad, 0x7a2bed6d63db8013, 0xc42a0fb0d6005edf, \
+  0x044b168e485ab9a9, 0xec19c0174226eb78, 0xb4826e474db6d9ef, 0xbdef3c5f6b99df6f, 0x363337e5c27bb7db, 0xb2da5d599dd7adcb, 0x45ac1967784583c1, \
+  0x1ce33cd1ebc9c92e, 0xb7b866b9f933e3b6, 0x005bca991a00b598, 0x5b5c40015aa4b176, 0x2e0024755d3185a2, 0xfa6cb2689a7e020c, 0xb50ffd3f6151bc41, \
+  0x66ee6453f600233c, 0xfdb7bee26299d9c6, 0x2defb98dfa83452c, 0x199661e63ad013b7, 0x85fcfe74e09a54f8, 0x2ecfc3d50b546b92, 0xf17c272f34aebcb4, \
+  0x715800b55258f93c, 0x0091d6367a83f586, 0xf600233c537b0078, 0x002cef1faf31b229, 0x3fc713905925ad1e, 0x88d30156b76d1e3a, 0x1bdc9774bb2796f3, \
+  0x6bcffd803f70e607, 0x208f14543a29a524, 0x25d1ac4a6c4e3b93, 0x414b1a726f6d5f1f, 0x8d075779ec560021, 0xc917c0dc0048e96a, 0x3571ee6600088f26, \
+  0xf32997191f5cae3b, 0x6e4d81f5aede3bde, 0xd61fc9c41f1fba77, 0x38fede8a97db7db2, 0xf6b8471fa6caea10, 0x0c821f66ac008f04, 0xa41d376c6168a6fb, \
+  0x9fdfb5e0312c0f56, 0xf40088f46f1c7e36, 0x5d5c2f49843cd993, 0xdaab92510147580d, 0x6d24dc268361b0fa, 0x3ff6dd51ecadbcd1, 0x3f9ff222afb3d5eb, \
+  0xab913371bfac8bff, 0x829634e8d3d1be3e, 0xf074f787e22a0052, 0x0048e826641d0f66, 0x300223c19aba3038, 0x982c2062f2e8d629, 0x52eccd3bee92474d, \
+  0xadf7dce6a371a00b, 0x4a4469e023997c78, 0x4449882dca3bfaf6, 0x05ce6176ec016cf0, 0x716964c124b02bcc, 0x3660cd8cb46ead4c, 0x88924986b5bcfc66, \
+  0xb8250012068bd6f4, 0xc7616a67470b58b6, 0x9f7785a11e2c1d04, 0xad1290741d0bc2d1, 0x1090023417568303, 0xd4ccb41d44ac83a9, 0x83a56c0c1d1cb741, \
+  0x3d6b2fa530b59dd1, 0x764b6c0088f7a73d, 0x49b5c081b95120ef, 0xdeb8c12cfb4b6f7c, 0xbfea70356764b79e, 0x2aec7e44562e164f, 0xc2d096b165d9ea78, \
+  0x021cf477ddda56d2, 0xfc513810207d8ab0, 0x156221600223ce81, 0x5d5c0733c7128fd7, 0x5bcbe6dc3dff6b26, 0xc290333cacccd56a, 0x9e813c1aeb727f15, \
+  0xf3e9d6ba65758bac, 0x1b810205a55fdcd4, 0x04cccf6d52e0c32b, 0xf3ecf3004b399334, 0x5bcea12e5a4b988e, 0xede77c06e4cbdf27, 0xe7738471300f8ac9, \
+  0x56f2826e3f222bce, 0xc3b379074a312e4b, 0xb8c50400249e7d2a, 0x609e38013333c9da, 0x206677004678b41f, 0x9585f63effb777d6, 0x05a6ee9f84c20566, \
+  0xe44534eef0a19cb3, 0x926b9dddbd9013c7, 0x040fb19f002273aa, 0x807199e91adc0282, 0x5ba474361c6432e5, 0x972f2bd93b8741c9, 0x77eeb81fc1e0fc1e, \
+  0x7d5677bee39e44e2, 0x6056febdb97f4dc5, 0xf41300f11ca700b7, 0x4d277780ded7d8c9, 0x1e782aa4c12524b5, 0xb0f7ddfbde636e21, 0xc3cc08dacb5ad57a, \
+  0x967e3acf99ad7728, 0xf5ad9c28c5040024, 0x898fcbacc9e40088, 0x14974ba5d026e44e, 0xe3e7e6950849cb67, 0x47b090ee7cd76b2d, 0x572b95fe44551f0e, \
+  0x78bf6c961af55c41, 0x96eb617399acf7ec, 0x7e5f96aec3ec966d, 0x0c22ec94d29960b9, 0x1000900aec49c1d3, 0x67b1b9706195823c, 0x6494679b323901ba, \
+  0x3b367d3a51d4edea, 0x787dd3c0e2ddc4ce, 0x161e3f23932da60b, 0xe0a4a60b4928b4a2, 0xb507a4b58989ead1, 0x940f895802d470f4, 0x1eb43d039b865040, \
+  0x318219253edce640, 0xb2744223f7fda0cf, 0x249572a665d2969b, 0x64afbfeccee3c0e9, 0xa49b0d86caaf830f, 0x0012473fcb9b2dbb, 0xc06e99e59c284b82, \
+  0x350989bd4cd25aa1, 0x34fb1ce2dcbc0515, 0xb826c7d5accb4f61, 0x040b8e191c772292, 0x782001240c1d9162, 0x44d01ba679db5712, 0xbe5bcb86cc0ce0e6, \
+  0x9e9e39a6d92bf2fc, 0x4ae7f95920dc3fdb, 0xf4d6e5debfafce82, 0xe1ea82de7d8bafa1, 0xb82040fb0560048e, 0xccaa62ae1364fb00, 0xf014525e2391fa3e, \
+  0xbf563d34560c0603, 0xe41acc70fd45235e, 0x1733c54b2fbfa8ee, 0x50cfb275921dfb2c, 0xa0ae081018456f73, 0x057729a8e5987178, 0xc48f1491cbbbd700, \
+  0x43cd49102b982de2, 0xcd3bbc1ce3ca6c7e, 0xf1f92c074ea753ff, 0x95a36d0f3afb6594, 0x3050b7040024867d, 0x8fee4d2780ad33cc, 0xf641c5b940eae3ae, \
+  0x7f62929de771754b, 0x722ebe1f24d2801e, 0x0020730e0fe60b39, 0x7f1445c10207d9cb, 0xf015bf73d72e1552, 0x1516c66c20e6cca5, 0xb13305c3069e2916, \
+  0x2b65b2ff26928931, 0xb96a05b14e1426dc, 0xfd886231ecb2f97c, 0x6dc100091f9fe493, 0xccada02b4cf08c14, 0x084cbbc7637180de, 0x7a3841ff7fb4285c, \
+  0x9c601fb0d7cbb8f4, 0x0ab31b139f03e73b, 0xc2f05b92cb75badd, 0xa3c2e2aa872d5f85, 0xb0a20256580efb7d, 0xf6ab41d97cf41a0d, 0x0048ecf873ad90e8, \
+  0xb8e7e4187163ee08, 0x93d180e0e0d80adf, 0x53bf6aadedf94f27, 0x9fe7e5251f96694f, 0x66014f71f0e65acf, 0x4805eeee6554c62a, 0x2256ab8f95c2d68e, \
+  0xdc4dc10207d8cb00, 0x4ccb1b84db33dd7e, 0xa09828fedcb1e209, 0x1b8dca8e5f34ddc4, 0xf47a308dfafd6137, 0xdde2923dc763d918, 0x1a6e7f2ad32383a0, \
+  0xfdbfdc4c1367987d, 0xbf6453ddede1578b, 0x5f306fded6e3f66b, 0xc1c1ddb0027b8660, 0xb9327a637a6ebe1a, 0xbcdca571ca6e3526, 0xfde4b16d369b0059, \
+  0xe55071ebd73757ab, 0x236e72a552a83aef, 0xdfb200127a1135f7, 0xa039b60e4fedfb3d, 0xe9e21c9584db43c2, 0xbd1e6498e472396e, 0xe16ba2b25c51b36c, \
+  0xca59f1f47a3d5f11, 0xd8e9c7cefff10b36, 0x2ff6b3589a5fed70, 0xecabfd8eefd91022, 0x21901e3fb8657153, 0xe8743bdcee20a673, 0x33f6e1fb1f92af47, \
+  0xaf4aaf54fee8f608, 0x7dfb33981dcee771, 0x4a1a59eb76cb4f48, 0x400e58306d6b3d8f, 0x1cf00dc37de3d4c5, 0xead6c8065111dc13, 0xb00c23030f542621, \
+  0xc77e4a132b08de38, 0xb5353fda511afd7b, 0x3bbf6440890f7562, 0x736b8a9b6ea8cff6, 0xf005751d844bfb92, 0xf57dc7bfad6f00fc, 0x84d3c67e5c719151, \
+  0x437ff9e0b150a5b0, 0xa211de3470e11f9f, 0x2fa35246384e4a42, 0xf995c309e1ff33d7, 0x94d5f78e53d2e3e7, 0xfb917ddf034b5dfe, 0xd9102242da497a9a, \
+  0x925d7b9298fd8eef, 0x08c130b0cd52f211, 0x03f381e1d83aa1f1, 0xf3cd8fb7cf9188de, 0x80e3e231ee5d3f4f, 0x31e637f15dd5be1c, 0x243c81e283bad36c, \
+  0xd3f05cdb7eac9be9, 0x10c8d3624b66c957, 0xe400ad9ce1d7e9f9, 0x88113e584645a6be, 0x70755549fdb4f7ec, 0xcf3accf5ae4b66cc, 0x7e7e40173020078c, \
+  0xa7726414c7e45bbe, 0xea5bd3a61b1d94f1, 0xc363c173dee0d6d1, 0x5bbe9a5122be79b0, 0x7e56ab125b338e09, 0x3d35f72000af2b90, 0x6f7ec88111f6c272, \
+  0xb374d7e6919cdfd8, 0x22654118e1404c74, 0xdcade6f377dd3d60, 0x967747d83505c7a4, 0x9294cfbff5973be2, 0x80220bb9b7fb3cf5, 0x82ccf79eb36305a7, \
+  0xc5405672cd5d914a, 0x4269e16ee997afeb, 0x0ab5cf35f721b63c, 0x7f65bdfb2204405b, 0x7a4b64de1181b30f, 0x7c7580899d090617, 0x47d1f75538f29b00, \
+  0x77dca571ece65b1f, 0xbfedc2f3a4b5eedf, 0x7cb45c61ca7b8772, 0xe7543a2fa73c718a, 0x7ab601844faef074, 0x9dc0476a0b3518e8, 0xae28f93f26c89f8d, \
+  0xcfbc86038100dc64, 0x1fb429dd19afb906, 0x6129fd96f7ec8811, 0x558640091df9297a, 0x964de3f30bbbe41c, 0x2dec16bfe9bd7293, 0x7a93c5c4e566b7bf, \
+  0x5a8064c278813027, 0xde78bfd93515b3a5, 0x7b334e9c13389ce1, 0x8e72bdbfe4a5f88e, 0x89b979afb907e3c7, 0x0222062e0f066fe6, 0x92c6895bb492fd91, \
+  0x1dac97f263ba6abe, 0x1f6014d7ec157690, 0x3145bf71e0d987b8, 0x3d712cf267139961, 0xb91e720fc64f7e4c, 0x013373d12f52c1af, 0xb93d2a11dfb22044, \
+  0x12cbe7fe40ab61c7, 0x56ae2ffbaabd504c, 0xf4f59ded678dadec, 0xc64f7e48a843db5b, 0xba5ac6b6f68a6e4f, 0x7dfb22044c3b0bd6, 0x91c9ce1e93677f61, \
+  0xf66587815800a14d, 0x5b50daf3b28c9734, 0xad48fe1358b787ab, 0xdc026e72e23d24c0, 0x572bd3f16bccb6d9, 0x9b09b586004cabbb, 0x3d7f657dfb220444, \
+  0xf2e1cf91da0e019d, 0xcf4eec1b86030561, 0x8f09022e7a7a5f1d, 0x7a4b014d923b6583, 0x5df1d14266dbf22b, 0x2b5ec36de19f8d5e, 0xb43a3bfe5df18013, \
+  0x7eccfbf644088e8a, 0x7441c8c352dbcc1c, 0xa54698e1d613c073, 0x23a03abfbff29e03, 0xae47feabd876ff14, 0x258a9a51eff4ef8f, 0xf7ec881136ec2527, \
+  0x19aa6388165afda5, 0x10c817adc80ad7cb, 0xa3bb2454ba92fc8f, 0xc3afd9828357667a, 0xbae47feebc671bfd, 0x11017422d73cbec6, 0x185db8fd96f7ec88, \
+  0xa74753e4db93e5cf, 0xc28cdf4aa6299d87, 0x6d39374e7e2bfdbd, 0x83f167d1387c14e9, 0x33feeddbc008975c, 0x8f7ec88111d3accc, 0xdf2f57385dbf6fdb, \
+  0x200b5f2c6091581a, 0x305b4b2fa75808b2, 0xfedf00040e1be3b6, 0xb6af0b4e931f883e, 0x1590e95c8d50affc, 0x7eda7bf644088e76, 0x0ad7272038c2edfb, \
+  0xbf667c9e50006770, 0xdab482aeb45c018f, 0x02fd6779083f2e92, 0x8ca8e35c720fc49f, 0x7bf644089c321b6c, 0x74c772c2edfb7eda, 0x6b9c61bbd63b920d, \
+  0x1969c0c2cac96ffd, 0xdb643bf212dde95c, 0x1f8b3e3993cafcfc, 0xdeec9392b2a6b8e4, 0x5db677ec88112060, 0xb550977f59b17718, 0x5fd7309ed704b804, \
+  0x2feb87aedf850be9, 0xcb7c1e29920cb1f5, 0xd51f5fb66001100c, 0x9de3f32baf770a1b, 0xff2c93f9adc2962f, 0x65671adb907e2afa, 0xbf644088d7d0db78, \
+  0x7485c1d10f0fec2f, 0x795c6e65a9b805b3, 0xede514165dbf214b, 0xd6e0872ff16fbb2e, 0x16b2864dbf2013fb, 0x0140675bf3e73f80, 0xb723ff040f6d19b3, \
+  0xc5b413b25fe51c35, 0x5447f6dbdfb22044, 0x6d4e7c95d2f08010, 0x9964596cee1679b8, 0xadfff42f3e4c772f, 0xd9ddb682a21c7983, 0x391ff8a06b62c8b4, \
+  0x1690cd0011e6dc8d, 0xdba07f6440893361, 0x10f9acee0f3f2f7f, 0x3ca3b33592790dae, 0x6bfe2a48515f973f, 0x06d759cb60282e27, 0x61ffe8814da32497, \
+  0x3480cb786926c2ad, 0x9102200adababfcd, 0x96a3c5deffb0defd, 0xc8364b4f91f5c02e, 0xddee1414f57f7e58, 0x0ec63707bd16b708, 0x3b05175d72dd2b84, \
+  0x8bfd9dfbd29c5792, 0xa4706099c766b929, 0xff6c090869a532c1, 0xcd65251ad3919723, 0xa184d0b917af818c, 0x8e70ff61bdfb2700, 0xd3ec96d5487204b5, \
+  0xb846eabdff7d817f, 0xae1cd9ed5c0bb836, 0x38dcb84f19606974, 0xc33f8cfb0e037ca9, 0xb71db6531bae5ddf, 0x14397dbbb844de60, 0xebc391ff9c2dd89d, \
+  0xb6d94ae34d7e0fa6, 0x103fb2400a35c66a, 0xb1c98a58295b2fec, 0xdc10e17c5fdaaf46, 0xed08f6f38a1d3a5a, 0x1fe1b2d5c6b0e47f, 0x900291f85d2fa25d, \
+  0xc7e4ac8793880fec, 0x09dff91d50d8c4e9, 0x12eadf1b07de9c2e, 0xdcfcf99daca771a9, 0xefdfb220447382e2, 0x3006e17e817ae3f6, 0x8c305aceffc8e885, \
+  0x44f1a3990e67abb3, 0x648014aff274b2d9, 0x8d59c8fd8e2fd93f, 0xc1efffe3f1f8caa7, 0xc9fb2403d11f6bdd, 0x1eebdd87ffb7c0fe, 0x76a62b2c9e356721, \
+  0x64807a2ed8e67dab, 0x914723f6c01fd93f, 0xeaf5a6cf946f1aab, 0x4fd9201e90506ced, 0x547226e47ec7fbf6, 0x7749e0f66ab2cde3, 0xfd93f64807a19faf, \
+  0xf1a9b912723f6401, 0x03d0f757a3fcf945, 0x391fb1c0fec9fb24, 0x7db5ff3f5965f1a9, 0x93f64807a67e3785, 0xfe7dfa571fb47efd, 0x3eeb28fe356f98d1, \
+  0x00f453d5f6fcbe18, 0xf723f60fdfb27ec9, 0xb2cfe344be19ccd6, 0x4a3b7f57b9e0e676, 0xff687dfb27ec900f, 0xd4cc867335b9c635, 0xbcef57ad3e594204, \
+  0xc9fb2403d31e3b43, 0x1eafa7f27fdbef7e, 0xca902687bbd69caf, 0xe1f0debee93a63a7, 0x3defd93f64807a1d, 0x3be3258dce66b97c, 0x7434d8196a04d556, \
+  0x93f64807a5a75981, 0x0f52514a72041efd, 0x936cc9543ad7967f, 0xf64fd9201e8dfda6, 0x3fc7dfda69d68fbb, 0x8b6465688d74b7f1, 0x0283fda6a94c8fbf, \
+  0x8c56a395fb27ec90, 0x2234c3a156a8e1f6, 0x34dc18ff9ad91197, 0x20053ef6ac465e64, 0xf68c7a473bf64fd9, 0x95351a3b91a57601, 0x16d649c98e865a17, \
+  0xde4cbf64fd920050, 0x5e432da182da1afe, 0x5ba43adcbcbda8d7, 0xb12175567fb0f49b, 0xb5fb26afd9200503, 0x390e76199f683aa1, 0xbf6875aa32c609a1, \
+  0x7da51c94feaa75ae, 0x18fd8307f6480144, 0xaadd181d85eaddeb, 0x6d07b30a950d4f4a, 0x6f2eaa8db3deb7fe, 0x052254d1df355a9e, 0x18cb18fd9a2fd920, \
+  0x138c62574373fdd3, 0x68d6ff6d2bcb39d3, 0xdd561bbd0990f378, 0xb08d4e5cec233eda, 0xde5cf8f97e0fc7db, 0xec8811295934a077, 0x1893188b18fd96f7, \
+  0xc3b318ab18a3189b, 0x8e640e18c44e859a, 0x213f414596787ffd, 0x4549000000005f34, 0x0000826042ae444e
+#define ICONS(X) \
+  X(16, 306, ICON_16) \
+  X(20, 366, ICON_20) \
+  X(24, 439, ICON_24) \
+  X(32, 503, ICON_32) \
+  X(40, 655, ICON_40) \
+  X(48, 1814, ICON_48) \
+  X(64, 2459, ICON_64) \
+  X(128, 5669, ICON_128) \
+  X(256, 11126, ICON_256)
+#endif
+#ifdef _WIN32
+// In the program file it is a resource, which is where Explorer, the taskbar and the window look for it. The layout is the one windres would make: a table for the
+// kind (3: a picture, 14: the list of all sizes), under it one for the number, then one for the language, and that leads to the bytes.
+#define ICON_TEXT(...) #__VA_ARGS__
+#define ICON_TABLE(entries) ".long 0, 0, 0\n .short 0, " #entries "\n"
+#define ICON_DOWN(id, to) ".long " #id ", .Licon_" #to " - .Licon + 0x80000000\n"
+#define ICON_NUMBER(size, bytes, ...) ICON_DOWN(size, size)
+#define ICON_LANGUAGE(size, bytes, ...) ".Licon_" #size ":\n" ICON_TABLE(1) ".long 0, .Licon_at" #size " - .Licon\n"
+#define ICON_AT(size, bytes, ...) ".Licon_at" #size ":\n .rva .Licon_png" #size "\n .long " #bytes ", 0, 0\n"
+#define ICON_LISTED(size, bytes, ...) ".byte " #size " & 255, " #size " & 255, 0, 0\n .short 1, 32\n .long " #bytes "\n .short " #size "\n"
+#define ICON_PNG(size, bytes, ...) ".p2align 3\n.Licon_png" #size ":\n .quad " ICON_TEXT(__VA_ARGS__) "\n"
+asm(".section .rsrc, \"dr\"\n .p2align 3\n.Licon:\n" ICON_TABLE(2) ICON_DOWN(3, pictures) ICON_DOWN(14, lists)
+    ".Licon_pictures:\n" ICON_TABLE(9) ICONS(ICON_NUMBER)
+    ".Licon_lists:\n" ICON_TABLE(1) ICON_DOWN(1, list)
+    ICONS(ICON_LANGUAGE)
+    ".Licon_list:\n" ICON_TABLE(1) ".long 0, .Licon_atlist - .Licon\n"
+    ICONS(ICON_AT)
+    ".Licon_atlist:\n .rva .Licon_sizes\n .long 132, 0, 0\n"
+    ".Licon_sizes:\n .short 0, 1, 9\n" ICONS(ICON_LISTED)
+    ICONS(ICON_PNG)
+    ".text\n");
+#endif
 
 // ---- what the window needs besides Cocoa, kept apart so that it can be tried without one ----
 // Everything that can be held down: key codes 0-127, then shift, control and the two mouse buttons.
@@ -157347,6 +159948,23 @@ struct Held {
     IFone::release();
   }
 };
+// Waits until the clock says t. A thread that sleeps wakes up somewhat late; by how much it has learnt from the last times, and that much is waited out awake.
+template <class Now, class Nap> static void waitUntil(double t, Now now, Nap nap) {
+  static double late = 3e-4;
+  for (double a = now(); a < t;) {
+    if (const double want = t - a - late; want > 1e-4) {
+      nap(want);
+      const double b = now();
+      late = std::clamp(std::max((b - a - want) * 1.25, late * .97), 3e-5, .0015);
+      a = b;
+      continue;
+    }
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#endif
+    a = now();
+  }
+}
 // The time between two pictures as the game should see it, and how often to show one. The clock is read at odd moments, but pictures appear on the beat of the
 // screen, so a step close to a whole number of beats becomes one; what was cut off is paid back little by little, so the game never runs fast or slow. A screen
 // with more than 90 beats a second gets a picture on every beat only while the work fits with room to spare: an even 60 looks better than a 120 that stumbles.
@@ -157354,10 +159972,68 @@ struct Pacer {
   double hz = 60, last = 0, owe = 0, flip = 0, off = 0, due = 0;
   int each = 1, good = 0, bad = 0, rest = 0, slip = 0;
   bool loose = false;
+#ifndef __APPLE__
+  // The screen's own clock, where the system tells it. rate: pages a second by its name, edge: when it turned one, span: how long a page stays, sure: how many
+  // came when they were expected, need: so many it takes to believe it, more each time it turned out wrong. Times are in seconds.
+  double rate = 60, edge = 0, span = 1 / 60., heard = 0;
+  int sure = 0, odd = 0, need = 12;
+  // goal: the page that the picture in the making is for, next: that of the one after it, usual and most: from reading the keys to the end of the drawing, as a
+  // rule and at worst lately, busy: the processor's part of it. shy: more room, because pictures came now in time and now too late.
+  double goal = 0, next = 0, usual = 0, most = 0, busy = 0, shy = 0;
+  double ready() const { return std::max(busy + 5e-4, usual - busy * .65); }  // both work at the same time, the graphics begin somewhat later
+  int queued = 0;  // pictures that wait for their page before the last one, where the system tells
+  bool told = false, eager = false;  // eager: more than 60 pictures a second
+  int stay() const { return std::max(1, (int)(rate / 60 + .1)); }  // so many pages for each picture: 144 a second make 72 even ones
+  bool locked() const { return sure >= need && (rate / stay() < 62 || eager); }
+  double gap() const { return locked() ? stay() * span : 1 / hz; }
+  double after(double t) const { return edge + ceil((t - edge) / span) * span; }  // the first page from t on
+  // The screen turned a page at t.
+  void page(double t) {
+    heard = t;
+    if (edge <= 0 || t - edge > 4 || t < edge - 4) {
+      edge = t;
+      sure = odd = 0;
+      return;
+    }
+    if (t < edge + span * .5) return;
+    const double n = floor((t - edge) / span + .5), miss = t - edge - n * span;
+    if (fabs(miss) > .1 * span) {
+      const bool was = sure >= need;
+      sure = std::max(0, std::min(sure, need + 8) - 4);
+      if (was && sure < need) need = std::min(need * 4, 100000);
+      if (++odd > 8) edge = t, sure = odd = 0;
+      return;
+    }
+    odd = 0;
+    if (++sure > 20 * need) need = 12;
+    edge += n * span + miss * .2;
+    span = std::clamp(span + miss / n * .02, .985 / rate, 1.015 / rate);
+  }
+  // What the picture took: the processor from reading the keys on, and the graphics.
+  void took(double own, double gpu) {
+    const double c = own + gpu, k = usual > 0 ? .05 : 1;
+    usual += (c - usual) * k;
+    busy += (own - busy) * k;
+    most = std::max(std::min(c, 1.9 * gap()), most + (usual - most) * .002);  // an even longer one could not have been made up for
+    shy = std::max(0., shy - 2e-6);
+  }
+  // The number of pictures handed over that have not been on the screen yet. When it goes to and fro, they come in now just before and now just after the bell.
+  void waiting(int n) {
+    n = std::clamp(n - 1, 0, 3);
+    if (told && n != queued) shy = std::min(.006, shy + .0004);
+    queued = n;
+    told = true;
+  }
+#endif
   void screen(double h) {
     if (!(h >= 24 && h <= 500)) h = 60;
 #ifndef __APPLE__
-    h = std::min(60., h);  // target 60 even on 100 or 144 Hz screens
+    if (h == floor(h) && fmod(h + 1, 12) == 0) h = (h + 1) / 1.001;  // 59 is short for 59.94
+    if (fabs(h - rate) > .01 * rate || h >= 62) {
+      if (fabs(h - rate) > .01 * rate) edge = goal = next = 0, sure = odd = good = bad = rest = 0, eager = false, span = 1 / h;
+      rate = h;
+    }
+    h = std::min(60., h);  // on its own clock 60 even on 100 or 144 Hz screens
 #endif
     if (fabs(h - hz) < .5) return;
     hz = h;
@@ -157369,6 +160045,18 @@ struct Pacer {
     double dt = last > 0 ? std::max(0., t - last) : 1 / hz;
     if (meter.on && last > 0) meter.sample(dt);
     last = t;
+#ifndef __APPLE__
+    // With the clock of the screen the game goes from the page of one picture to that of the next, whenever the two were made.
+    if (locked() && next > 0) {
+      if (t + ready() > next) next = after(t + ready());
+      if (goal > 0) dt = std::max(0., next - goal);
+      goal = next;
+      owe = 0;
+      const double n = floor(dt / DT + .5);
+      if (n > 0 && fabs(dt - n * DT) < .01 * dt) dt = n * DT;  // 59.94 pages a second: two ticks of the game for each, not three now and then
+      return (float)std::min(dt, .05);
+    }
+#endif
     if (dt > .05) {
       owe = 0;
       return .05f;
@@ -157387,33 +160075,63 @@ struct Pacer {
   }
   // ms: what the slower of processor and graphics needed for the picture.
   void cost(float ms) {
+#ifdef __APPLE__
     if (hz <= 90) return;
-    if (rest > 0) rest--;
     const double P = 1000 / hz;
-    if (each == 1) {
+    bool all = each == 1;
+#else
+    if (sure < need || rate / stay() < 62) return;
+    const double P = 1000 * stay() * span;
+    bool all = eager;
+#endif
+    if (rest > 0) rest--;
+    if (all) {
       bad = ms > .95 * P ? bad + 3 : std::max(0, bad - 1);
       if (bad > 60) {
-        each = 2;
+        all = false;
         bad = good = 0;
         rest = 1800;
       }
     } else {
+#ifdef __APPLE__
       good = ms < .7 * P ? good + 1 : 0;
+#else
+      good = ms < .85 * P ? good + 1 : std::max(0, good - 10);  // the choice is between even ones and a 60 that does not fit into the beat of the screen
+#endif
       if (good > 120 && rest <= 0) {
-        each = 1;
+        all = true;
         good = bad = 0;
       }
     }
+#ifdef __APPLE__
+    each = all ? 1 : 2;
+#else
+    eager = all;
+#endif
   }
 #ifndef __APPLE__
-  // Submit the finished image immediately. HDR conversion, GPU interop and
-  // a blocking swap all count towards the interval. Only sleep what remains
-  // before the next input sample, on an absolute clock to avoid timer drift.
+  // Where a picture stays for several pages, a finished one is held back until the page before its own has turned.
+  double hold(double now) const { return locked() && stay() > 1 && goal > 0 ? std::clamp(goal - span + .001 - now, 0., .05) : 0; }
+  // The picture was handed over. How long to rest before the keys are read for the next one: it should be ready shortly before the screen turns to its page, or,
+  // when some took much longer lately, by so much earlier. Without the screen's clock an absolute one of our own paces the pictures, to avoid the drift of timers.
   double idle(double now) {
-    const double interval = 1 / hz;
-    if (due <= 0 || last < due - interval || last > due + interval) due = last;
-    due += interval;
-    if (now >= due + interval) due = now;  // don't burst after a stall or restore
+    if (now - heard > 3) sure = 0;
+    if (!locked()) {
+      goal = next = 0;
+      const double interval = 1 / hz;
+      if (due <= 0 || last < due - interval || last > due + interval) due = last;
+      due += interval;
+      if (now >= due + interval) due = now;  // don't burst after a stall or restore
+      return std::max(0., due - now);
+    }
+    const double G = gap(), lead = std::min(most + .0025 + shy, 1.9 * G);
+    double on = std::max(goal, after(now) + queued * span);  // late for its page: it gets the one that comes now
+    if (goal <= 0 && !told) on += 2 * span;                  // the driver may still hold some from before. They go first
+    next = edge + floor((on + G - edge) / span + .5) * span;
+    if (now + ready() > next) next = after(now + ready());
+    // Nothing to give away when one of the two is at its limit. But no picture is made further ahead than a full queue would let it: without vertical sync nobody
+    // else holds the pictures back, and each one takes the game a whole page on.
+    due = next - (busy > .9 * G || usual - busy > G ? 3.5 * G : lead);
     return std::max(0., due - now);
   }
 #else
@@ -157446,6 +160164,44 @@ struct Pacer {
 };
 
 #ifndef GAME_TEST
+// What has been handed to the graphics and is not through yet. The processor may be one picture ahead, so that both work at the same time, but no further: every
+// picture more in the driver's queue is another sixtieth between the hand and the eye.
+struct Line {
+  GLsync mark[2] = {};
+  // window: the picture went out through the window's own swap. One pixel of the next one behind it, and the mark opens when the swap is done and not just the drawing.
+  void put(bool window) {
+    if (window) {
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      glEnable(GL_SCISSOR_TEST);
+      glScissor(0, 0, 1, 1);
+      glClear(GL_COLOR_BUFFER_BIT);
+      glDisable(GL_SCISSOR_TEST);
+    }
+    if (mark[1]) glDeleteSync(mark[1]);
+    mark[1] = mark[0];
+    mark[0] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+  }
+  // Waits for the last picture (0) or the one before it (1), but not for ever. True when that one got through in the meantime.
+  bool wait(int i, double secs) {
+    if (!mark[i]) return false;
+    const GLenum r = glClientWaitSync(mark[i], GL_SYNC_FLUSH_COMMANDS_BIT, (GLuint64)(std::max(0., secs) * 1e9));
+    if (r == GL_TIMEOUT_EXPIRED) return false;
+    glDeleteSync(mark[i]);
+    mark[i] = nullptr;
+    return r == GL_CONDITION_SATISFIED;
+  }
+  // Between two pictures: waits until the one before the last is through, true when it was not. A processor that is late itself needs no such brake, and does not
+  // ask the driver for news each time either.
+  int turn = 0;
+  bool rest() {
+    const bool brake = R.own < R.beat * .85f || R.gpuMs > R.beat * .85f, held = brake && wait(1, .05);
+    if (brake || ++turn % 4 == 0)
+      R.listen();
+    else
+      R.listened = true;
+    return held;
+  }
+};
 #if defined(__linux__) && defined(GRIDLOCK_VULKAN_HDR)
 // Open Vulkan at the first HDR probe so PCs without the loader can still start in SDR.
 #define VULKAN_CALLS(X) X(vkAcquireNextImageKHR) X(vkAllocateCommandBuffers) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindImageMemory) \
@@ -158114,6 +160870,7 @@ struct Window {
   id app = nullptr, win = nullptr, view = nullptr, ctx = nullptr;
   Held held;
   Pacer pace;
+  Line line;
   bool quit = false, ready = false, fresh = true, grabbed = false, busy = false, menus = true, turning = false;
   int pw = 1, ph = 1;
   double hidden = 0, touched = 0;  // fresh: the picture's place on the screen has changed; busy: a picture is being made; turning: on the way to or from full
@@ -158405,11 +161162,13 @@ struct Window {
     const double due = t + pace.wait(t);
     if (due > t) {
       glFlush();
-      if (t = now(); t < due) usleep((useconds_t)((due - t) * 1e6));
+      waitUntil(due, now, [](double s) { usleep((useconds_t)(s * 1e6)); });
       t = now();
     }
     msg<void>(ctx, "flushBuffer");
     pace.shown(t, now());
+    line.put(false);
+    line.rest();
   }  // the graphics chip gets its work before the wait, so that the picture is finished when its turn comes
   void picture() {
     if (busy) return;
@@ -158530,6 +161289,7 @@ int main() {
 struct Window {
   Held held;
   Pacer pace;
+  Line line;
   DesktopOutput output;
   bool quit = false, ready = false, fresh = true, grabbed = false, busy = false, menus = true;  // as in the Cocoa window
   int pw = 1, ph = 1;
@@ -158653,10 +161413,20 @@ struct Window {
     R.budget = (float)std::min(13.5, 1000 / pace.hz * (pace.hz > 90 ? 1.62 : .82));
     R.beat = (float)(1000 / pace.hz * (pace.hz > 90 ? 2 : 1));
   }
+  int asked = 0;
   void show() {
-    if (!output.present()) plat::swap();
-    double idle = pace.idle(plat::now());
-    if (idle > 0) plat::nap(idle);
+    if (const double t = plat::now(), h = pace.hold(t); h > 0) {
+      glFlush();
+      waitUntil(t + h, plat::now, plat::nap);
+    }
+    const bool swapped = !output.present();
+    if (swapped) plat::swap();
+    line.put(swapped);
+    line.rest();
+    double t, hz;
+    if ((pace.sure < 60 || ++asked % 4 == 0) && plat::beat(t, hz) && fabs(hz - pace.rate) < .015 * pace.rate) pace.page(t);
+    const double a = plat::now();
+    waitUntil(a + pace.idle(a), plat::now, plat::nap);
   }
   void picture() {
     if (busy) return;
@@ -158667,6 +161437,7 @@ struct Window {
     game.frame(dt, output.begin(*this), pw, ph, R.sceneScale(pw, ph));
     R.own = (float)(plat::now() - t0) * 1000;
     pace.cost(std::max(R.own, R.gpuMs));
+    pace.took(R.own * .001, R.gpuMs * .001);
     show();
     busy = false;
   }
@@ -158750,6 +161521,7 @@ static double now() {
 typedef GLXContext (*glXCreateContextAttribsARBProc)(Display *, GLXFBConfig, GLXContext, Bool, const int *);
 typedef void (*glXSwapIntervalEXTProc)(Display *, GLXDrawable, int);
 typedef int (*glXSwapIntervalMESAProc)(unsigned int);
+typedef Bool (*glXGetSyncValuesOMLProc)(Display *, GLXDrawable, int64_t *, int64_t *, int64_t *);
 
 struct Window {
   Display *dpy = nullptr;
@@ -158760,6 +161532,7 @@ struct Window {
   Atom wmDelete = 0, wmState = 0, wmFull = 0;
   Held held;
   Pacer pace;
+  Line line;
   DesktopOutput output;
   bool quit = false, ready = false, fresh = true, grabbed = false, busy = false, menus = true;
   bool isFocused = false, mapped = false, f11Held = false;
@@ -158895,6 +161668,41 @@ struct Window {
       dpy = nullptr;
     }
   }
+  // The icon for the title bar, the taskbar and the window switcher: width, height and the pixels, one size after the other. The largest stays out, all of them
+  // have to fit into one message to the X server.
+  void showIcon() {
+    std::vector<unsigned long> all;
+    auto add = [&](const uint64_t *png) {
+      cairo_surface_t *s = cairo_image_surface_create_from_png_stream(
+          [](void *from, unsigned char *to, unsigned n) {
+            const char *&at = *(const char **)from;
+            memcpy(to, at, n);
+            at += n;
+            return CAIRO_STATUS_SUCCESS;
+          },
+          &png);
+      const int w = cairo_image_surface_get_width(s), h = cairo_image_surface_get_height(s);
+      if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS && w <= 128) {
+        all.insert(all.end(), {(unsigned long)w, (unsigned long)h});
+        for (int y = 0; y < h; y++)
+          for (int x = 0; x < w; x++) {
+            const uint32_t c = ((const uint32_t *)(cairo_image_surface_get_data(s) + (size_t)y * cairo_image_surface_get_stride(s)))[x], a = c >> 24;
+            uint32_t p = a << 24;
+            for (int k = 0; k < 24 && a; k += 8) p |= std::min(255u, ((c >> k & 255) * 255 + a / 2) / a) << k;  // Cairo's colours are already dimmed by a
+            all.push_back(p);
+          }
+      }
+      cairo_surface_destroy(s);
+    };
+#define X(size, bytes, ...)                       \
+  {                                               \
+    static const uint64_t png[] = {__VA_ARGS__}; \
+    add(png);                                     \
+  }
+    ICONS(X)
+#undef X
+    XChangeProperty(dpy, win, XInternAtom(dpy, "_NET_WM_ICON", False), XA_CARDINAL, 32, PropModeReplace, (const unsigned char *)all.data(), (int)all.size());
+  }
   void open() {
 #ifdef GRIDLOCK_VULKAN_HDR
     output.xThreads = XInitThreads() != 0;
@@ -158951,6 +161759,9 @@ struct Window {
     XFree(vi);
 
     XStoreName(dpy, win, "Gridlock '02");
+    XClassHint name{(char *)"gridlock", (char *)"Gridlock '02"};
+    XSetClassHint(dpy, win, &name);
+    showIcon();
     XSizeHints hints{};
     hints.flags = PMinSize;
     hints.min_width = 640;
@@ -159005,6 +161816,9 @@ struct Window {
     } else if (supports("GLX_MESA_swap_control")) {
       if (auto set = (glXSwapIntervalMESAProc)glXGetProcAddressARB((const GLubyte *)"glXSwapIntervalMESA")) set(1);
     }
+    if (supports("GLX_OML_sync_control")) pages = (glXGetSyncValuesOMLProc)glXGetProcAddressARB((const GLubyte *)"glXGetSyncValuesOML");
+    const char *maker = (const char *)glGetString(GL_VENDOR);
+    fenceTells = !pages && maker && strstr(maker, "NVIDIA");
     int opcode = 0, error = 0, major = XkbMajorVersion, minor = XkbMinorVersion;
     if (XkbQueryExtension(dpy, &opcode, &xkbBase, &error, &major, &minor))
       XkbSelectEventDetails(dpy, XkbUseCoreKbd, XkbStateNotify, XkbGroupStateMask, XkbGroupStateMask);
@@ -159138,13 +161952,49 @@ struct Window {
     if (!fresh) return;
     fresh = false;
     pace.screen(60.0);
+    pagesAt = 0;
     R.budget = (float)std::min(13.5, 1000 / pace.hz * (pace.hz > 90 ? 1.62 : .82));
     R.beat = (float)(1000 / pace.hz * (pace.hz > 90 ? 2 : 1));
   }
+  // The screen's own clock. Mesa and the X server tell when a page was turned and how many there were. With NVIDIA the swap is a part of what the graphics
+  // work off in turn, so the fence behind it opens as the page turns.
+  glXGetSyncValuesOMLProc pages = nullptr;
+  bool fenceTells = false, swapped = false;
+  int asked = 0, strange = 0;
+  int64_t pagesAt = 0, swaps = 0;
+  double pagesT = 0;
+  void look() {
+    if (!pages || (pace.busy > .8 * pace.gap() && ++asked % 4)) return;
+    int64_t ust = 0, msc = 0, sbc = 0;
+    if (!pages(dpy, win, &ust, &msc, &sbc) || ust <= 0) return;
+    static const double zero = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() - now();
+    const double t = ust * 1e-6 - zero, a = now();
+    if (t > a + .001 || t < a - .1) return;
+    if (const int64_t n = msc - pagesAt; pagesAt && n >= 40) {
+      const double hz = n / std::max(1e-3, t - pagesT);
+      strange = n < 600 && hz > 24 && hz < 500 && fabs(hz - pace.rate) > .01 * pace.rate ? strange + 1 : 0;
+      if (strange > 2) pace.screen(hz), strange = 0;
+      pagesAt = 0;
+    }
+    if (!pagesAt) pagesAt = msc, pagesT = t;
+    pace.page(t);
+    if (swapped && sbc > 0) pace.waiting((int)std::clamp<int64_t>(swaps - sbc, 0, 9));
+  }
   void show() {
-    if (!output.present()) glXSwapBuffers(dpy, win);
-    double idle = pace.idle(now());
-    if (idle > 0) usleep((useconds_t)(idle * 1e6));
+    const auto nap = [](double s) { usleep((useconds_t)(s * 1e6)); };
+    if (const double t = now(), h = pace.hold(t); h > 0) {
+      glFlush();
+      waitUntil(t + h, now, nap);
+    }
+    swapped = !output.present();
+    if (swapped) glXSwapBuffers(dpy, win), swaps++;
+    line.put(swapped);
+    if (line.rest() && fenceTells) pace.page(now());
+    if (fenceTells && !line.mark[1]) pace.waiting(1);
+    look();
+    const double a = now(), rest = pace.idle(a);
+    if (fenceTells && rest > .001 && line.wait(0, rest - .0005)) pace.page(now());
+    waitUntil(a + rest, now, nap);
   }
   void picture() {
     if (busy) return;
@@ -159155,6 +162005,7 @@ struct Window {
     game.frame(dt, output.begin(*this), pw, ph, R.sceneScale(pw, ph));
     R.own = (float)(now() - t0) * 1000;
     pace.cost(std::max(R.own, R.gpuMs));
+    pace.took(R.own * .001, R.gpuMs * .001);
     show();
     busy = false;
   }
@@ -159164,6 +162015,7 @@ struct Window {
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     front.loading(k, 0, pw, ph);
     glXSwapBuffers(dpy, win);
+    swaps++;
     if (quit) {
       leave();
       exit(0);
@@ -159220,6 +162072,7 @@ int main() {
 #include <windowsx.h>
 #include <audioclient.h>
 #include <avrt.h>
+#include <dwmapi.h>
 #include <ksmedia.h>
 #include <mmdeviceapi.h>
 #include <timeapi.h>
@@ -159508,7 +162361,9 @@ void open(const char *title, void (*fn)(const Event &)) {
   c.style = CS_OWNDC;
   c.lpfnWndProc = proc;
   c.hInstance = me;
-  c.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+  auto icon = [&](int w, int h) { return (HICON)LoadImageW(me, MAKEINTRESOURCEW(1), IMAGE_ICON, GetSystemMetrics(w), GetSystemMetrics(h), 0); };
+  c.hIcon = icon(SM_CXICON, SM_CYICON);
+  c.hIconSm = icon(SM_CXSMICON, SM_CYSMICON);
   c.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
   c.lpszClassName = L"Gridlock02";
   if (!RegisterClassExW(&c)) fail("The window class could not be registered.");
@@ -159592,6 +162447,24 @@ double hertz() {
   d.dmSize = sizeof d;
   if (!GetMonitorInfoW(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &i) || !EnumDisplaySettingsW(i.szDevice, ENUM_CURRENT_SETTINGS, &d)) return 0;
   return d.dmDisplayFrequency;
+}
+// When the main screen last turned a page and how many it turns a second, as the window manager tells. Another screen keeps a beat of its own.
+bool beat(double &t, double &hz) {
+  using Ask = HRESULT(WINAPI *)(HWND, DWM_TIMING_INFO *);
+  static const Ask ask = [] {
+    const HMODULE m = LoadLibraryW(L"dwmapi.dll");
+    return m ? (Ask)(void *)GetProcAddress(m, "DwmGetCompositionTimingInfo") : nullptr;
+  }();
+  MONITORINFO m;
+  m.cbSize = sizeof m;
+  if (!ask || !GetMonitorInfoW(MonitorFromWindow(win, MONITOR_DEFAULTTONEAREST), &m) || !(m.dwFlags & MONITORINFOF_PRIMARY)) return false;
+  DWM_TIMING_INFO i = {};
+  i.cbSize = sizeof i;
+  LARGE_INTEGER f;
+  if (FAILED(ask(nullptr, &i)) || !i.qpcVBlank || !i.qpcRefreshPeriod || !QueryPerformanceFrequency(&f)) return false;
+  t = (double)i.qpcVBlank / (double)f.QuadPart;
+  hz = (double)f.QuadPart / (double)i.qpcRefreshPeriod;
+  return fabs(t - now()) < .1;
 }
 bool active() { return GetForegroundWindow() == win; }
 bool seen() { return !IsIconic(win); }
