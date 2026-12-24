@@ -1135,7 +1135,8 @@ struct Input {
   bool down[K_COUNT] = {}, hit[K_COUNT] = {}, rel[K_COUNT] = {};
   bool any = false;
   float mx = 0, my = 0;
-};  // mx, my: mouse travel since the last tick, points
+};  // mx, my: mouse travel since the last picture. Under Windows in counts of the mouse, elsewhere in points of the pointer
+static float gReach = 1;  // how many pixels the pointer on the desktop goes for one of them; the pointers inside the game go as far
 
 // ---- rigid bodies ------------------------------------------------------------
 // The game's own face for the Jolt physics engine, which sits further down in this file. Metres, kilograms, seconds; y is up. Ids are never 0.
@@ -34083,10 +34084,17 @@ struct World {
   float sight(vec3 o, vec3 d, float maxT, bool all = false) const {
     float t = ray(o, d, maxT, all);
     if (d.y > -.02f && terrainFlat(o.x, o.z) && terrainFlat(o.x + d.x * t, o.z + d.z * t)) return t;
-    for (float s = 0; s < t; s += std::max(.5f, t / 40)) {
-      vec3 p = o + d * s;
-      if (p.y < terrainY(p.x, p.z)) return s;
-    }
+    const float step = std::max(.5f, t / 40);
+    auto under = [&](float s) { return o.y + d.y * s < terrainY(o.x + d.x * s, o.z + d.z * s); };
+    for (float s = 0; s < t; s += step)
+      if (under(s)) {
+        float a = std::max(0.f, s - step);
+        for (int i = 0; i < 8; i++) {  // the place itself, to a centimetre
+          const float m = (a + s) * .5f;
+          (under(m) ? s : a) = m;
+        }
+        return s;
+      }
     return t;
   }
   bool clear(vec3 a, vec3 b) const {
@@ -61743,7 +61751,7 @@ void jobDrop();
 // flow: phases, moving about, waves, money, saving. 30_flow.inc
 void begin(int station, int seed = 0);        // go down
 void tick(const Input &in, float dt);         // instead of the city's tick, 120 Hz. in.mx, my are 0 here, see look()
-void look(float mx, float my);                // once a picture: mouse travel, with the player's own gain on it
+void look(float turn, float tilt);            // once a picture: how far the mouse turns his head, in radians
 View view(float dt, float mix);               // the picture he sees; mix between the last two ticks
 void draw(const View &v, float mix, Mesh &m);  // fills R.statics, R.insts, R.lights and the moving mesh
 void hurtMe(float dmg, vec3 from, int kind);  // called by zombies, blasts and trains
@@ -61939,7 +61947,7 @@ bool shopOpen();
 // means leaving) and sets me.frozen meanwhile. Keys of the list may read "arm_N" for a gun and "refill" for ammunition too. In DEAD and UP the pay slip is printed; the flow goes on
 // once slipDone(). The combo, the count and hit marks need no calls, they follow run and zed. Titles that start with WAVE get the big sign with the number in its bullet.
 bool slipDone();                                          // the slip has been read and put away
-bool hudMouse(float mx, float my);                        // an open screen has a pointer of its own and takes the mouse; false when none is open
+bool hudMouse(float mx, float my);                        // an open screen takes the mouse for a pointer of its own, in units of the canvas; false: none is open
 void caption(int who, const char *text, float secs = 5);  // a subtitle. who: 0 the loudspeaker, 1 Marcy, 2 Dex himself
 bool captionOn();                                         // somebody is being quoted: wait before you say the next thing
 void walkOff();                                           // from the pause menu: up the stairs, whatever that costs
@@ -75845,8 +75853,9 @@ struct Player {
   } alarm;
   int nearVeh = -1;  // nearVeh: something he could get into from here, for the HUD. sitD: how long climbing in takes
   int lockNpc = -1, lockCar = -1;
-  vec3 aimDir{1, 0, 0}, aimAt, camEye;
-  bool aiming = false, lookBack = false;
+  vec3 aimDir{1, 0, 0}, aimAt, camEye, camHub;
+  bool aiming = false, byMouse = false, sighting = false, lookBack = false;  // byMouse: the last shot came from the mouse, or while it was aiming. sighting: he
+                                                                             // looks along the gun, with the mouse or at whom he holds with Q
   GpuMesh gun[WP_N];
   // the heavy tools
   bool loaded = true;                          // a round is in the tube
@@ -75863,7 +75872,8 @@ struct Player {
   static constexpr float LOAD = 1.75f;
   bool heavy() const { return hero.weapon == WP_RPG || hero.weapon == WP_SAW; }
   float turn = 0,
-        mouseT = 0;  // aimAt: the point being aimed at; camEye: written by the camera; turn: aiming with the keys alone, left and right turn the camera
+        mouseT = 0;  // aimAt: the point being aimed at; camEye, camHub: written by the camera, where it is and the place in the
+                    // middle of its picture that is abreast of him; turn: aiming with the keys alone, left and right turn the camera
 
   static float axis(const Input &in, Key a, Key b) { return (in.down[a] ? 1.f : 0) - (in.down[b] ? 1.f : 0); }
   vec3 base() const { return hero.p + vec3{0, visY, 0}; }
@@ -76726,6 +76736,31 @@ struct Player {
       }
     return npc >= 0 || car >= 0;
   }
+  // How far a ray goes until it meets somebody who stands at p and is h tall. 0: it begins inside him. 1e9: it goes past him.
+  static float body(vec3 o, vec3 d, vec3 p, float h) {
+    const float a = std::max(1e-6f, d.x * d.x + d.z * d.z), x = o.x - p.x, z = o.z - p.z, b = x * d.x + z * d.z, q = b * b - a * (x * x + z * z - .27f * .27f);
+    if (q < 0) return 1e9f;
+    const float y = fabsf(d.y) < 1e-6f ? 1e-6f : d.y, feet = (p.y - o.y) / y, crown = (p.y + h - o.y) / y;
+    const float in = std::max((-b - sqrtf(q)) / a, std::min(feet, crown)), out = std::min((sqrtf(q) - b) / a, std::max(feet, crown));
+    return out < std::max(in, 0.f) ? 1e9f : std::max(in, 0.f);
+  }
+  float bodyOf(int i, vec3 o, vec3 d) const { return body(o, d, life.npc[i].p, life.npc[i].rag >= 0 ? .45f : 1.8f); }
+  // What is in the middle of the picture, for a gun: the first thing its bullet would stop at. A rocket goes through wire.
+  vec3 sighted(vec3 eye) const {
+    const vec3 f = hero.look, o = camHub + f * (dot(eye - camHub, f) + .3f), e = o - eye;  // from just in front of him
+    float wall = 120, wire;
+    // Thin things count, unless one stands between him and the line of the camera, which then looks along the other side of a fence.
+    if (W.ray(eye, norm(e), len(e), true, nullptr, &wire) >= len(e)) wall = W.ray(o, f, wall, true, nullptr, hero.weapon == WP_RPG || wire < len(e) ? &wire : nullptr);
+    const float land = W.sight(o, f, wall);
+    int in = -1;
+    wall = carsRay(o, f, land, &in);
+    if (wall <= 0 && hero.weapon != WP_RPG) wall = carsRay(o, f, land, nullptr, in);  // it begins inside the van beside him. A rocket would graze the van
+    float t = wall;
+    for (int i = 0; i < NPC_ALL; i++)
+      if (life.npc[i].on) t = std::min(t, bodyOf(i, o, f));
+    const vec3 at = o + f * t;
+    return t == wall && dot(at - eye, f) < 1 ? eye + f * 20 : at;
+  }
   vec3 muzzle() const {
     vec3 h = sk.j[J_HAR];
     return h + aimDir * (hero.weapon == WP_SMG ? .36f : .24f) + vec3{0, .08f, 0};
@@ -76751,21 +76786,27 @@ struct Player {
       if (lockNpc >= 0 && lockNpc == n0) pick(eye, yawDir(hero.yaw), 42, .55f, lockNpc, lockCar);
     }
     const bool tube = hero.weapon == WP_RPG, saw = hero.weapon == WP_SAW, bore = saw && sawT > .8f && (in.down[K_KICK] || in.down[K_FIRE]);
-    bool q = in.down[K_Q], mouse = in.down[K_AIM] || (in.down[K_FIRE] && (gunOut() || saw));
+    // A gun that was fired with the mouse goes on pointing where he looks for as long as it is up. The keys leave it on what they had picked.
+    const bool click = in.down[K_AIM] || in.down[K_FIRE] || in.hit[K_FIRE];
+    bool fire = gunOut() && ((hero.weapon == WP_SMG ? in.down[K_KICK] || in.down[K_FIRE] : in.hit[K_KICK] || in.hit[K_FIRE]));
+    if (fire) byMouse = click;
+    bool q = in.down[K_Q], mouse = in.down[K_AIM] || (click && (gunOut() || saw)) || (byMouse && gunOut() && (holdT > 0 || wantT > 0));
     if (!q || (lockNpc >= 0 && (!life.npc[lockNpc].on || len(chestOf(lockNpc) - eye) > 55)) || (lockCar >= 0 && !cars.v[lockCar].on)) lockNpc = lockCar = -1;
     if (int a, b; lockNpc >= NPC_N && life.npc[lockNpc].rag >= 0 && pick(eye, aimDir, 42, .55f, a, b) && a >= NPC_N)
       lockNpc = a;  // one policeman down: on to the next
-    bool fire = gunOut() && ((hero.weapon == WP_SMG ? in.down[K_KICK] || in.down[K_FIRE] : in.hit[K_KICK] || in.hit[K_FIRE]));
     if (tube && fire && loaded && free) wantT = .6f;
     wantT = tube ? wantT - dt : 0;
     if (tube) fire = wantT > 0 ? aimW > .86f : fire && !loaded;  // it has to be on the shoulder first
     aiming = free && (q || mouse || wantT > 0 || bore || (gunOut() && (holdT > 0 || fire)));
+    sighting = q || in.down[K_AIM] || (mouse && gunOut());
     if (aiming) {
       vec3 at;
       if (lockNpc >= 0)
         at = chestOf(lockNpc);
       else if (lockCar >= 0)
         at = cars.v[lockCar].at({0, cars.v[lockCar].s().cy, 0});
+      else if (mouse && gunOut())
+        at = sighted(eye);
       else if (mouse) {
         float t = W.ray(camEye + hero.look * 2.2f, hero.look, 120);
         int c = -1;
@@ -76784,7 +76825,7 @@ struct Player {
           at = aimAt;
       }
       aimAt = at;
-      aimDir = norm(damp(aimDir, norm(at - eye), aimW < .1f ? 60 : 22, dt));
+      aimDir = norm(damp(aimDir, norm(at - eye), aimW < .1f || fire ? 1000 : 22, dt));  // at once for a shot, or one after a quick turn goes the old way
     }
     aimW = damp(aimW, aiming ? 1 : 0, aiming ? 16 : 9, dt);
     hero.aim = aimW;
@@ -77143,15 +77184,26 @@ struct Player {
     holdT = 1.1f;
     kick = 1;
     flashT = .045f;
-    vec3 m = muzzle(), d = norm(aimAt - m);
-    if (dot(d, aimDir) < .5f) d = aimDir;
+    const vec3 m = muzzle(), eye = hero.p + vec3{0, 1.45f, 0};
+    vec3 from = m, d = norm(aimAt - m);
+    // Aimed nearer than the end of the barrel, or before the gun is up and out in front of him: the shot goes the way he looks.
+    const bool up = aimW > .5f && dot(norm(flat(m - eye)), norm(flat(aimDir))) > .96f;
+    if (!up || dot(d, aimDir) < .5f) from = eye, d = aimDir;
+    float l = up ? len(m - eye) : 0;
+    for (int i = 0; i < NPC_ALL; i++)
+      if (life.npc[i].on)
+        if (const float s = bodyOf(i, eye, norm(m - eye)); s < l) {  // somebody stands between him and the end of the barrel
+          l = s;
+          from = eye;
+          d = norm(vec3{life.npc[i].p.x, eye.y + (m.y - eye.y) * s / len(m - eye), life.npc[i].p.z} - eye);
+        }
     float sp = (smg ? .022f : .007f) * (len(hv) > 1 ? 1.8f : 1);
     d = norm(d + r.dir() * sp);
     snd.play(smg ? SX_SMG : SX_SHOT, .8f, 0, r.r(.96f, 1.04f));
     fx.flash(m, d);
     gEvents.push(EV_SHOT, m, 1, -1, 0);
     shake = std::max(shake, smg ? .05f : .09f);
-    bullet(m, d, 90, smg ? .22f : .35f, 0, -1);
+    bullet(from, d, 90, smg ? .22f : .35f, 0, -1);
   }
 
   // What a bullet of his finds on a car besides sheet metal: a tyre, or the tank behind the back wheels, which does not take many.
@@ -77198,7 +77250,7 @@ struct Player {
     }
     const int s = stuffOf(q.mat);
     fx.chips(q.p, q.n, q.col, s, k);
-    if (wall && s != HIT_LEAF) {
+    if (wall && s != HIT_LEAF && q.mat != M_FENCE) {  // in a wire fence it would hang between the wires
       if (s == HIT_STONE) fx.pock(q.p, q.n, r.r(.035f, .065f) * k, .75f, 5);
       fx.pock(q.p, q.n, (s == HIT_GLASS ? .030f : r.r(.014f, .022f)) * k, .95f, 6);
     }
@@ -77216,33 +77268,27 @@ struct Player {
   // Goes past people on the shooter's own side, who know to keep out of the line of fire.
   float bullet(vec3 o, vec3 d, float range, float dmg, int by, int self) {
     int sol = -1, car = -1, npc = -1;
-    float t = W.sight(o, d, range, true);
-    t = std::min(t, W.ray(o, d, t, true, &sol));
+    float t = W.ray(o, d, range, true, &sol);
+    if (const float land = W.sight(o, d, t, true); land < t) t = land, sol = -1;
     int c = -1;
     float u = carsRay(o, d, t, &c);
     if (c >= 0) {
       t = u;
       car = c;
     }
-    auto person = [&](vec3 p, float h) {
-      float a = d.x * d.x + d.z * d.z, x = o.x - p.x, z = o.z - p.z, b = x * d.x + z * d.z, q = b * b - a * (x * x + z * z - .27f * .27f);
-      if (a < 1e-6f || q < 0) return 1e9f;
-      float s = (-b - sqrtf(q)) / a, y = o.y + d.y * s;
-      return s > 0 && y > p.y && y < p.y + h ? s : 1e9f;
-    };
     for (int i = 0; i < NPC_ALL; i++)
       if (life.npc[i].on && i != self && !(i >= NPC_N && (by == DR_COP || by == DR_GANG) && (police.a[i - NPC_N].role == AR_THUG) == (by == DR_GANG))) {
-        float s = person(life.npc[i].p, life.npc[i].rag >= 0 ? .45f : 1.8f);
-        if (s < t) {
+        float s = bodyOf(i, o, d);
+        if (s < t && (s > 0 || by == 0)) {
           t = s;
           npc = i;
           car = -1;
         }
       }
-    bool me = by != 0 && hero.mode != PM_CAR && person(hero.p, hero.mode == PM_RAGDOLL ? .5f : 1.8f) < t;
+    const float s = by != 0 && hero.mode != PM_CAR ? body(o, d, hero.p, hero.mode == PM_RAGDOLL ? .5f : 1.8f) : 0;
+    const bool me = s > 0 && s < t;  // at arm's length they fight with their hands
     if (me) {
-      t = person(hero.p, 1.8f);
-      if (t > 1e8f) t = 1;
+      t = s;
       hero.hurt(dmg * .3f);
       shake = std::max(shake, .25f);
     }
@@ -82588,18 +82634,20 @@ static ChaseCam cam;
 // Everything hangs on a pivot near the body or the roof of the car. The mouse turns the camera around it; left alone, it swings in behind by itself.
 struct ModeCam {
   float climb = 0, tightT = 0, dodge = 0, dodgeTo = 0, hid = 0, yaw = 0, pitch = .14f, dist = 4, fov = 1.05f, freeT = 0, roll = 0, side = .34f, revT = 0,
-        back = 0, over = 0, lift = 0, blend = 1, clock = 0;
+        back = 0, over = 0, lift = 0, levelT = -1, gunT = -1, blend = 1, clock = 0;
   vec3 eye, piv, oldEye, oldAt, relEye, relAt;
   float oldFov = 1, seat = 0, seen = 0, spin = 0, hd0 = 0, clear = 0;
-  bool init = false;
+  bool init = false, close = false;  // close: right behind him, and it stays that until his gun has been down for a while
   bool through = false;
   int mode = 0, was = -1;  // mode: C key, 0 normal 1 far 2 close. lift: looking down on him when his back is to a wall. climb: looking over the car behind his.
-                           // dodge: a step sideways when something slim hides him. over: seconds since it all ended
-  void look(float mx, float my) {
-    if (mx == 0 && my == 0) return;
-    float k = player.aimW > .5f ? .6f : 1;
-    yaw = wrapPi(yaw + mx * .0032f * k);
-    pitch = clampf(pitch + my * .0028f * k, player.aimW > .5f ? -1.15f : std::min(-.75f, pitch), 1.25f);
+                           // dodge: a step sideways when something slim hides him. over: seconds since it all ended. levelT: how long it stays down for his
+                           // gun. gunT: how long it keeps the shoulder it has for his gun, a little longer, so that one move brings it back
+  // The mouse asks for so many radians. Where the lens magnifies because he aims, it gets as much less: a count of the mouse always moves the picture as far.
+  void look(float turn, float tilt) {
+    if (turn == 0 && tilt == 0) return;
+    const float k = std::min(1.f, tanf(fov * .5f) / tanf(.525f));
+    yaw = wrapPi(yaw + turn * k);
+    pitch = clampf(pitch + tilt * k, player.aimW > .5f ? -1.15f : std::min(-.75f, pitch), 1.25f);
     freeT = 1.6f;
   }
   // How far the camera may stand from o towards d: feelers to the four sides keep the near plane out of walls, and samples along the way out of quays.
@@ -82633,6 +82681,7 @@ struct ModeCam {
     const bool ended = hero.dead || hero.busted;
     clock += dt;
     freeT -= dt;
+    gunT = player.aiming && s.mode == PM_FOOT ? 3.5f : gunT - dt;
     over = ended ? over + dt : 0;
     const float sp = len(flat(s.vel)), big = vs ? VEH[vs->kind].half.x : 0, tall = vs ? VEH[vs->kind].half.y : 0;
     const bool bike = vs && VEH[vs->kind].cls != VC_CAR;
@@ -82682,6 +82731,7 @@ struct ModeCam {
     bool hood = false;
     if (vs) {
       seat += dt;
+      levelT -= dt;
       if (seat < 4 && freeT < 0 && sp <= 1.2f && !ended)
         yaw = wrapPi(yaw + clampf(wrapPi(s.heading - yaw) * (1 - expf(-2.6f * dt)), -2.4f * dt, 2.4f * dt) *
                                smooth(0, .5f, seat));  // just got in: round to the back of it
@@ -82714,6 +82764,8 @@ struct ModeCam {
       const bool aim = player.aiming && s.mode == PM_FOOT;
       D = mode == 1 ? 5.4f : mode == 2 ? 2.3f : 3.5f;
       wantSide = mode == 1 ? .1f : .32f;
+      close = gunT > 0 && levelT > -.5f && (close || dist < 1.2f);
+      if (close) wantSide = .52f;  // or his head is in front of the lens
       if (sp > 5 && s.mode == PM_FOOT) {
         D += .35f;
         wantFov = 1.12f;
@@ -82737,7 +82789,7 @@ struct ModeCam {
         yaw = wrapPi(yaw + player.turn * 2.0f * dt);
         if (player.lockNpc >= 0 || player.lockCar >= 0) {
           vec3 d = player.aimAt - piv;
-          yaw = lerpAng(yaw, atan2f(d.z, d.x) - .10f, 1 - expf(-7 * dt));
+          yaw = lerpAng(yaw, atan2f(d.z, d.x) - (side < 0 ? -.10f : .10f), 1 - expf(-7 * dt));
           pitch = damp(pitch, clampf(.10f - d.y / std::max(1.f, len(flat(d))), -.5f, .7f), 6, dt);
           freeT = -1;
         }
@@ -82750,8 +82802,16 @@ struct ModeCam {
       if (player.lookBack) vy = s.heading + PI;
       vec3 rt{-sinf(vy), 0, cosf(vy)};
       vec3 hip = piv - vec3{0, .75f, 0};
-      if (!aim && wantSide > .2f && parked(hip, rt, 1.6f, -1) < 1.5f && parked(hip, rt * -1.f, 1.6f, -1) > 1.5f)
-        wantSide = -.75f;  // beside a car it looks over the other shoulder. Walking towards the camera leaves it alone, walking across it brings it round
+      if (gunT <= 0 && !close && wantSide > .2f && parked(hip, rt, 1.6f, -1) < 1.5f && parked(hip, rt * -1.f, 1.6f, -1) > 1.5f)
+        wantSide = -.75f;  // beside a car it looks over the other shoulder, but not between two shots. Walking towards the camera leaves it alone, walking
+                           // across it brings it round
+      if (gunT > 0 && s.mode == PM_FOOT) {  // beside a wall or a van as well for his gun, or his head is in front of the cross hairs
+        // Abreast of the line to whom he holds with Q: the view itself turns a little with the shoulder, and where a wall begins the two would never agree.
+        const vec3 q = flat(player.aimAt - piv);
+        if (aim && !player.lookBack && (player.lockNpc >= 0 || player.lockCar >= 0) && len(q) > .3f) rt = norm(vec3{-q.z, 0, q.x});
+        auto beside = [&](vec3 d) { return std::min(W.ray(piv, d, 1), parked(piv, d, .7f, -1) + .3f); };
+        if (beside(rt) < (side < 0 ? .85f : .55f) && beside(rt * -1.f) > (side < 0 ? .7f : .85f)) wantSide = -.52f;
+      }
     }
     if (ended) {
       yaw = wrapPi(yaw + .22f * dt);
@@ -82766,7 +82826,7 @@ struct ModeCam {
     fov = damp(fov, wantFov, 4, dt);
     side = damp(side, wantSide, 6, dt);
     roll = damp(roll, wantRoll, 5, dt);
-    vec3 at;
+    vec3 at, hub = piv;
     if (hood) {  // on the bonnet, or over the bars; looks out of the back with V
       const VehSpec &q = VEH[vs->kind];
       float x = bike ? .30f : q.half.x * .30f, y = bike ? q.seat.y + .78f : bodyTop(vs->kind, x) + .24f;
@@ -82778,11 +82838,12 @@ struct ModeCam {
       if (sg < 0 && !bike) x = -q.half.x * .82f, y = std::max(y, bodyTop(vs->kind, x) + .3f);
       eye = vs->p + qrot(vs->q, {x, y, 0});
       vec3 f = qrot(vs->q, {sg, 0, 0});
-      float a = freeT > 0 ? wrapPi(yaw - s.heading) : 0;
+      const float w = freeT > .001f ? smooth(0, .4f, freeT) / smooth(0, .4f, freeT + dt) : 0, a = wrapPi(yaw - s.heading) * w;
+      yaw = wrapPi(s.heading + a);  // glides back to the road when the mouse has been left alone
+      pitch = lerp(.058f, pitch, w);
       f = qrot(qaxis({0, 1, 0}, -a), f);
-      at = eye + f * 6 - vec3{0, freeT > 0 ? pitch * 3 : .35f, 0};
+      at = eye + f * 6 - vec3{0, 6 * tanf(pitch), 0};
       v.up = norm(lerp(vec3{0, 1, 0}, qrot(vs->q, {0, 1, 0}), .85f));
-      if (freeT < 0) yaw = s.heading;
       dist = 2;
     } else {
       {
@@ -82808,9 +82869,12 @@ struct ModeCam {
         float l = fabsf(side);
         p0 += q * std::max(0.f, std::min(l, W.ray(piv, q, l + .3f) - .3f));
       }
+      hub = p0;
       float R = room(p0, d, D);
       if (!vs) {
-        lift = damp(lift, smooth(1.7f, .5f, R) * std::max(0.f, 1.05f - pitch), 6, dt);
+        // From above, the cross hairs would not be in the picture. It stays down for a while after a shot, or it would go up and down with each one.
+        levelT = player.aiming && player.sighting && s.mode == PM_FOOT ? 3 : levelT - dt;
+        lift = damp(lift, levelT > 0 ? 0 : smooth(1.7f, .5f, R) * std::max(0.f, 1.05f - pitch), levelT > 0 ? 14 : 6, dt);
         if (lift > .02f) {
           d = away(pitch + lift);
           R = room(p0, d, D);
@@ -82892,6 +82956,8 @@ struct ModeCam {
     }
     if (ended) v.dof = .4f, v.focus = len(piv - v.eye);
     player.camEye = v.eye;
+    const vec3 f = yawDir(yaw) * cosf(pitch) + vec3{0, -sinf(pitch), 0};
+    player.camHub = !vs && lift > .02f ? hub : v.eye + f * dot(piv - v.eye, f);
     v.keep = piv;
     v.low = vs && !bike ? .3f + tall * .7f : .5f;
     v.live = !hood;
@@ -93622,6 +93688,32 @@ struct Chart {
   }
 };
 static Chart chart;
+// How fast the mouse turns the view, as the number shooters have always had for it: at 1 the view turns .022 degrees for one count of the mouse.
+struct MouseSpeed {
+  static constexpr float COUNTS = 2.5f, POINTS = 8.3f;  // usual for the counts of a mouse, and for the points of a pointer the system has already tamed
+#ifdef __APPLE__
+  static constexpr float USUAL = POINTS;
+#else
+  static constexpr float USUAL = COUNTS;
+#endif
+  static constexpr float LEAST = .1f, MOST = 20;
+  static float turn(float s) { return s * (.022f * PI / 180); }  // radians for one count
+  // Round numbers one or two in a hundred apart, by hundredths, so that they come back from the file as they were.
+  static int notch(float s) { return s < 2 ? 1 : s < 5 ? 5 : s < 10 ? 10 : 20; }
+  static float neat(float s) {
+    const int n = notch(s);
+    return clampf(roundf(s * 100 / n) * n / 100, LEAST, MOST);
+  }
+  static float step(float s, int d) { return neat(s + d * .01f * notch(d < 0 ? s - .001f : s)); }
+  // Its place on a slider, 0 to 1: the same way along it is always the same change in the hand.
+  static float place(float s) { return logf(s / LEAST) / logf(MOST / LEAST); }
+  static float at(float u) { return neat(LEAST * powf(MOST / LEAST, u)); }
+  // Up to version 1.2 there were five steps around a usual speed that was three times too fast for a mouse on a PC.
+  static float ofStep(int i) {
+    static const float g[] = {.5f, .75f, 1, 1.4f, 2};
+    return neat(USUAL * g[i]);
+  }
+};
 // ============================================================================
 //  22. SAVED PROGRESS
 //      What a player would hate to lose, in one small text file a person can
@@ -93648,6 +93740,7 @@ struct SaveData {
   int graphics = Renderer::ADAPTIVE;
   under::Career night;  // what he is and has below the streets
   int gain = 2, sky = 0, view[2] = {}, volume = 10;
+  float mouse = MouseSpeed::USUAL;
   bool flicker = true;  // the options, which outlive a game. flicker: lamps may stutter. mute: car radios stay off; view: the cameras
   bool begun() const { return jobs || secs >= 1; }
   // Every line of the file: written, read and compared through this one list, what matters most first.
@@ -93695,7 +93788,8 @@ struct SaveData {
     v.num("music", music, 0, 1);
     v.num("shake", shake, 0, 1);
     v.num("invert", invert, 0, 1);
-    v.num("mouse", gain, 0, 4);
+    v.num("mouse", gain, 0, 4);  // for older versions, as they left it
+    v.num("mouse_speed", mouse, MouseSpeed::LEAST, MouseSpeed::MOST);
     v.num("weather", sky, 0, 3);
     v.num("graphics", graphics, 0, 2);
     v.num("hdr", hdr, 0, 1);
@@ -93715,6 +93809,7 @@ struct SaveData {
   }
   // What fits by itself but not together.
   void mend() {
+    if (!(mouse > 0)) mouse = MouseSpeed::ofStep(gain);
     night.arms |= 1u << under::AR_BAT | 1u << under::AR_PISTOL;
     guns |= 1;
     for (int i = 0; i < WP_N; i++)
@@ -93911,6 +94006,7 @@ struct Saves {
   static bool parse(const std::string &s, SaveData &d) {
     int known = 0;
     bool end = false;
+    d.mouse = 0;  // a file of an older version does not have it
     for (size_t i = s.compare(0, 3, "\xef\xbb\xbf") ? 0 : 3; i < s.size() && !end;) {
       const size_t e = s.find_first_of("\r\n", i);
       const bool cut = e == std::string::npos;
@@ -94244,14 +94340,10 @@ struct Front {
   Tally tally;  // asked: QUIT in the middle of a game wants a second press. direct: the map was opened from the game and closes back into it
   bool shake = true, invert = false, flicker = true;  // flicker off: broken lamps and the train after a blast glow dimly instead of flashing
   int gain = 2, sky = 0, volume = 10;
-  float startHour = 17.1f;  // options
+  float startHour = 17.1f, speed = MouseSpeed::USUAL;  // options. speed: of the mouse. gain: what older versions had for it, only kept for them
   vec2 mouse{-1, -1};
   bool moved = false, press = false, click = false;
   float wheel = 0;  // from the window, in canvas units
-  static float gainOf(int i) {
-    static const float g[] = {.5f, .75f, 1, 1.4f, 2};
-    return g[i];
-  }
   void tick_(float p = 1.6f) { snd.play(SX_CLICK, .30f, 0, p); }
   void point(float x, float y) {
     vec2 q{x * ink.H * ink.pw / std::max(1, ink.ph), y * ink.H};
@@ -94357,7 +94449,7 @@ struct Front {
         invert = !invert;
         break;
       case 5:
-        gain = (gain + d + 5) % 5;
+        for (int k = abs(d); k > 0; k--) speed = MouseSpeed::step(speed, d > 0 ? 1 : -1);
         break;
       case 6: {
         float &h = title ? startHour : gEnv.hour;
@@ -94386,15 +94478,37 @@ struct Front {
   static const int OPT_N = 11;
 #endif
   static constexpr float OPT_H = OPT_N == 12 ? 31 : 34;
+  enum { O_VOLUME = 0, O_MOUSE = 5 };  // the two that are sliders
+  static bool slides(int i) { return i == O_VOLUME || i == O_MOUSE; }
+  float share(int i) const { return i == O_VOLUME ? volume * .1f : MouseSpeed::place(speed); }
+  void slide(int i, float u) {
+    const float was = share(i);
+    if (i == O_VOLUME)
+      volume = (int)roundf(sat(u) * 10);
+    else
+      speed = MouseSpeed::at(sat(u));
+    if (share(i) != was) ratchet(1.3f + .6f * share(i));
+  }
+  // The clicks of a slider on the move, however fast that is.
+  void ratchet(float p) {
+    if (fabsf(t - clickT) < .05f) return;
+    clickT = t;
+    tick_(p);
+  }
+  int drag = -1;  // the slider in the hand
+  float grip = 0, held = 0, run = 0, turned = 0, clickT = -1, trackX = 0, trackW = 1;  // grip: how far beside its middle the knob was taken. held: for how long
+                                                                                       // a key has been down, run: where it has got to. turned: the wheel,
+                                                                                       // until it makes a step
+  int from = -1;  // where the button went down
+  bool pressWas = false;
   std::string optValue(int i) const {
-    static const char *D[] = {"DAWN", "MORNING", "NOON", "AFTERNOON", "GOLDEN HOUR", "NIGHT", "MIDNIGHT"}, *S[] = {"AS IT COMES", "CLEAR", "RAIN", "FOG"},
-                      *G[] = {"SLOW", "EASY", "NORMAL", "QUICK", "FAST"};
+    static const char *D[] = {"DAWN", "MORNING", "NOON", "AFTERNOON", "GOLDEN HOUR", "NIGHT", "MIDNIGHT"}, *S[] = {"AS IT COMES", "CLEAR", "RAIN", "FOG"};
     return i == 0   ? volume ? fmt("%d%%", volume * 10) : "SILENT"
            : i == 1 ? snd.music ? "ON" : "OFF"
            : i == 2 ? shake ? "ON" : "OFF"
            : i == 3 ? flicker ? "ON" : "OFF"
            : i == 4 ? invert ? "ON" : "OFF"
-           : i == 5 ? G[gain]
+           : i == 5 ? fmt("%.2f", speed)
            : i == 6 ? D[dayPart(title ? startHour : gEnv.hour)]
            : i == 7 ? S[sky]
            : i == 8 ? R.quality == Renderer::NATIVE ? "NATIVE" : R.quality == Renderer::PERFORMANCE ? "PERFORMANCE" : "ADAPTIVE"
@@ -94443,6 +94557,8 @@ struct Front {
   void go(Page p) {
     page = p;
     pageT = 0;
+    drag = from = -1;
+    turned = held = 0;
     opt = 0;
     asked = false;
     if (p == KEYS) tab = title ? GU_FOOT : under::run.on() ? GU_UNDER : hud.guide(hero.mode, hero.veh) % GU_N;
@@ -94469,9 +94585,10 @@ struct Front {
   }
   Act steer(Input &in, float dt) {
     pageT += dt;
-    const bool mv = moved, ck = click;
+    const bool mv = moved, ck = click, taken = !pressWas && (press || click);  // taken: the button has gone down, and may be up again already
     const float wh = wheel;
     moved = click = false;
+    pressWas = press;
     wheel = 0;
     bool ok = in.hit[K_OK] || (in.hit[K_OLLIE] && page != CHART) || in.hit[K_ACT] * (page != CHART),
          esc = in.hit[K_PAUSE] || (page != HOME && page != CHART && in.hit[K_HELP]);
@@ -94479,6 +94596,8 @@ struct Front {
     Act act = NOTHING;
     if (in.hit[K_MUSIC]) option(1, 1);
     int at = over();
+    if (taken) from = at;
+    const bool tap = ck && at == from && drag < 0;  // a click that ends where it began. Letting go of a slider is none
     if (page == CHART) {
       if (esc || in.hit[K_METHOD] || in.hit[K_HELP]) {
         tick_(1.3f);
@@ -94509,7 +94628,7 @@ struct Front {
         tick_();
       }
       sel = std::min(sel, n - 1);
-      if (ck && at >= 0 && at < n) {
+      if (tap && at >= 0 && at < n) {
         asked = asked && at == sel;
         sel = at;
         ok = true;
@@ -94567,27 +94686,50 @@ struct Front {
         tab = (tab + dx + GU_N) % GU_N;
         tick_();
       }
-      if (ck && at >= 100 && at < 100 + GU_N) {
+      if (tap && at >= 100 && at < 100 + GU_N) {
         tab = at - 100;
         tick_();
       }
     }
     if (page == OPTIONS) {
+      const int was = opt;
       if (dy) {
         opt = (opt + dy + OPT_N) % OPT_N;
         tick_();
       }
-      if (mv && at >= 200 && at < 200 + OPT_N) opt = at - 200;
-      if (dx)
+      const int row = at >= 200 && at < 200 + OPT_N ? at - 200 : -1, way = in.down[K_RIGHT] - in.down[K_LEFT];
+      if (mv && row >= 0 && drag < 0) opt = row;
+      // A slider stays with the pointer until the button is let go, wherever that is.
+      if (taken && row >= 0 && slides(row) && mouse.x > trackX - 14 && mouse.x < trackX + trackW + 14) {
+        opt = drag = row;
+        grip = mouse.x - (trackX + trackW * share(row));
+        if (fabsf(grip) > 10) grip = 0;
+      }
+      if (opt != was) turned = 0, held = -1e6f;  // a key that is still down belongs to the row before
+      turned = slides(opt) && drag < 0 ? turned * wh >= 0 ? turned + wh : wh : 0;
+      held = way && slides(opt) ? held + dt : 0;
+      bool runs = false;
+      if (drag >= 0) {
+        slide(drag, (mouse.x - grip - trackX) / trackW);
+        if (!press) drag = -1;
+      } else if (dx)
         option(opt, dx);
-      else if (ok)
+      else if (fabsf(turned) >= 1) {
+        option(opt, (int)turned);
+        turned -= truncf(turned);
+      } else if (held > .4f) {  // the knob runs along the track
+        runs = true;
+        run = sat(run + way * dt * (opt == O_MOUSE ? .15f : .5f));
+        slide(opt, run);
+      } else if (ok)
         option(opt, 1);
-      else if (ck && at >= 200 && at < 200 + OPT_N) {
-        opt = at - 200;
+      else if (tap && row >= 0) {
+        opt = row;
         option(opt, mouse.x < valueX ? -1 : 1);
       }
+      if (!runs) run = share(opt);
     }
-    if (esc || (ck && at == 99) || (page != OPTIONS && ok)) {
+    if (esc || (tap && at == 99) || (page != OPTIONS && ok)) {
       go(HOME);
       tick_(1.3f);
     }
@@ -94708,6 +94850,13 @@ struct Front {
     ink.plate(bx, by, bw, bh, .88f, 12);
     if (page == KEYS) keys(bx, by, bw, bh);
     if (page == OPTIONS) options(bx, by, bw);
+#ifdef _WIN32
+    if (page == OPTIONS && opt == O_MOUSE) {  // here the counts are the mouse's own, so it can be said in centimetres
+      const float inch = 2.54f * 360 / (.022f * speed);
+      ink.fit(FN_BODY, 16, bx + 28, by + bh + 20, C(Ink::PAPER, .9f),
+              fmt("A full turn takes %.1f cm of desk at 800 DPI, %.1f cm at 1600 DPI.", inch / 800, inch / 1600), bw - 56, -1, Hud::ol(1.6f));
+    }
+#endif
     if (page == STATS) stats(bx, by, bw);
     const float ex = bx + bw - 96;
     ink.text(FN_BODY, 15, ex + 40, by + 24, C(Ink::PAPER, .8f), "Back");
@@ -94716,7 +94865,8 @@ struct Front {
     if (page == KEYS)
       foot({{"A D", "Other vehicles"}, {"ESC", "Back"}});
     else if (page == OPTIONS)
-      foot({{"W S", "Choose"}, {"A D", "Change"}, {"ESC", "Back"}});
+      foot(slides(opt) ? std::vector<KeyRow>{{"W S", "Choose"}, {"A D", "Change"}, {"MOUSE", "Drag, or turn the wheel"}, {"ESC", "Back"}}
+                       : std::vector<KeyRow>{{"W S", "Choose"}, {"A D", "Change"}, {"ESC", "Back"}});
     else
       foot({{"ESC", "Back"}});
   }
@@ -94743,6 +94893,8 @@ struct Front {
     ink.checkRow(x + 22, y + 56, w - 44, 3.6f, .85f);
     const float vw = 236, vx = x + w - vw - 30;
     valueX = vx + vw * .5f;
+    trackX = x + 226;  // the sliders run between the names and the values
+    trackW = vx - 20 - trackX;
     for (int i = 0; i < OPT_N; i++) {
       float yy = y + 68 + (i + .5f) * OPT_H;
       bool on = i == opt;
@@ -94750,8 +94902,14 @@ struct Front {
       ink.icon(I[i], x + 46, yy, 23, C(on ? Ink::CAB : Ink::PAPER));
       ink.text(FN_BODY, 21, x + 74, yy, C(Ink::PAPER), N[i]);
       ink.box(vx, yy - 14, vw, 28, 6, C(on ? Ink::CAB : 0x24222a));
-      if (!i) ink.box(vx + 34, yy + 9, vw - 68, 3, 1, C(on ? Ink::NIGHT : Ink::DUST, .3f)), ink.box(vx + 34, yy + 9, (vw - 68) * volume * .1f, 3, 1, C(on ? Ink::NIGHT : Ink::CAB));
-      ink.text(FN_CAPS, 17, vx + vw * .5f, yy + (i ? .5f : -2.5f), C(on ? Ink::NIGHT : Ink::PAPER), optValue(i), 0);
+      if (slides(i)) {
+        const float at = trackW * share(i), k = drag == i ? 1.15f : 1;
+        ink.box(trackX, yy - 2, trackW, 4, 1.5f, C(Ink::DUST, .35f));
+        ink.box(trackX, yy - 2, at, 4, 1.5f, C(Ink::CAB));
+        if (i == O_MOUSE) ink.box(trackX + trackW * MouseSpeed::place(MouseSpeed::USUAL) - 1, yy - 7, 2, 14, 1, C(Ink::DUST, .6f));  // the usual speed
+        ink.box(trackX + at - 5 * k, yy - 10 * k, 10 * k, 20 * k, 3, C(on ? Ink::PAPER : Ink::DUST));
+      }
+      ink.text(FN_CAPS, 17, vx + vw * .5f, yy + .5f, C(on ? Ink::NIGHT : Ink::PAPER), optValue(i), 0);
       for (float s : {-1.f, 1.f}) ink.icon(IC_CHEV, vx + vw * .5f + s * (vw * .5f - 15), yy, 12, C(on ? Ink::NIGHT : Ink::DUST), Ink::Fx(), s * PI / 2);
       spots.push_back({x + 18, yy - OPT_H * .5f, w - 36, OPT_H, 200 + i});
     }
@@ -94955,6 +95113,7 @@ void Saves::keep(SaveData &d) const {
   d.flicker = front.flicker;
   d.invert = front.invert;
   d.gain = front.gain;
+  d.mouse = front.speed;
   d.sky = front.sky;
   d.graphics = R.quality;
   d.hdr = R.allowHDR;
@@ -94972,6 +95131,7 @@ void Saves::options() const {
   front.flicker = d.flicker;
   front.invert = d.invert;
   front.gain = d.gain;
+  front.speed = d.mouse;
   front.sky = d.sky;
   R.quality = d.graphics;
   R.allowHDR = d.hdr;
@@ -104614,12 +104774,14 @@ struct Shell : Host {
   Gallery gallery;
   OS os;
   bool started = false, raised = false, pressed = false, camera = false, shifted = false;
-  float motion = 0, t = 0, saveIn = 0, cursorVisible = 0, repeatIn = 0, zoom = 1, yaw = 0, pitch = 0, aspect = 16.f / 9;
+  float motion = 0, t = 0, saveIn = 0, cursorVisible = 0, repeatIn = 0, zoom = 1, yaw = 0, pitch = 0, aspect = 16.f / 9, tall = 720;
   float touchAge = 1;
   bool warned = false;
   int repeating = 0, forwarding[261] = {};
   vec2 cursor{360,420};
   bool active() const { return raised || motion > 0; }
+  // What a pixel of the picture is in units of the display: 840 of them are 164.2 mm, and the picture shows as many as Stage::draw() lets it.
+  float pixel() const { return 840 / 164.2f * 2 * std::max(93.f, 81 / aspect) / tall; }
   int calendarYear = -1, calendarDay = -1;
   bool h24 = true;
   Str dayLabel;
@@ -104965,8 +105127,8 @@ struct Shell : Host {
         touchAge = std::min(1.f, touchAge + dt);
         if (in.mx || in.my || in.hit[K_FIRE]) {
           cursorVisible = 2.35f;
-          cursor.x = ::clampf(cursor.x + in.mx * 1.16f, 0, 719.99f);
-          cursor.y = ::clampf(cursor.y + in.my * 1.16f, 0, 839.99f);
+          cursor.x = ::clampf(cursor.x + in.mx * gReach * pixel(), 0, 719.99f);
+          cursor.y = ::clampf(cursor.y + in.my * gReach * pixel(), 0, 839.99f);
           os.pointer(1, cursor.x, cursor.y);
         }
         if (!pressed && in.hit[K_FIRE]) {
@@ -104983,7 +105145,7 @@ struct Shell : Host {
         }
       }
       // The game still advances at 120 Hz. A held key or shutter press must not escape on close.
-      in.mx = in.my = 0;
+      if (raised) in.mx = in.my = 0;
       memset(in.hit, 0, sizeof in.hit);
       if (!active()) {
         release();
@@ -105047,6 +105209,7 @@ struct Shell : Host {
   }
   void present(GLuint fb, int w, int h) {
     aspect = w / (float)h;
+    tall = (float)h;
     gallery.pump(os);
     // The tap handler runs inside draw(). Submit it before the next event can quit the game.
     // The boot clock advances in tick(). Both screens face inward while the
@@ -105399,11 +105562,11 @@ struct CarPhoto {
     if (in.hit[K_CAM]) preset(c, shot + 1);
     if (in.hit[K_OLLIE]) lens = (lens + 1) % 3;
     if (in.hit[K_RESET]) depth = !depth;
-    const float gain = Front::gainOf(front.gain) * 50 / mm(lens);
+    const float gain = MouseSpeed::turn(front.speed) * 50 / mm(lens);
     int h = in.down[K_RIGHT] - in.down[K_LEFT], z = in.down[K_DOWN] - in.down[K_UP];
     if (!z && !h) steering = true;  // don't zoom on entry with the gas pedal down
-    yaw = wrapPi(yaw + in.mx * gain * .0032f + (steering ? dt * h * 1.55f : 0));
-    pitch = clampf(pitch + in.my * gain * (front.invert ? -.0028f : .0028f), -1.42f, 1.52f);
+    yaw = wrapPi(yaw + in.mx * gain + (steering ? dt * h * 1.55f : 0));
+    pitch = clampf(pitch + in.my * gain * (front.invert ? -1 : 1), -1.42f, 1.52f);
     if (steering) zoom = clampf(zoom + dt * z * .68f, .32f, 1.8f);
     lift = clampf(lift + dt * (in.down[K_ACT] - in.down[K_Q]), -.65f, 1.6f);
     View v;
@@ -142616,11 +142779,11 @@ static void headMe(float dt) {
   me.kickR *= expf(-11 * dt);
   legs.kick = {me.kickP, me.kickY, me.kickR};
 }
-void look(float mx, float my) {
-  if (hudMouse(mx, my) || run.phase == DEAD || run.phase == UP) return;
-  const float slow = lerp(1, gunZoom() * .75f, sat(held.aim));
-  me.yaw = wrapPi(me.yaw + mx * .0030f * slow);
-  me.pitch = clampf(me.pitch + my * .0027f * slow, -1.5f, 1.5f);
+void look(float turn, float tilt) {
+  if (shopOpen() || run.phase == DEAD || run.phase == UP) return;
+  const float k = tanf(me.fov * .5f * lerp(1, gunZoom(), smooth(0, 1, held.aim))) / tanf(me.fov * .5f);  // as much less as the picture is magnified
+  me.yaw = wrapPi(me.yaw + turn * k);
+  me.pitch = clampf(me.pitch + tilt * k, -1.5f, 1.5f);
 }
 
 // ---- waves ----
@@ -153081,8 +153244,8 @@ static void director(float dt) {
     if (pack.grabber >= 0) me.grab -= .3f;
   }
   pack.lastArm = held.arm, pack.lastMag = held.mag;
-  if (pack.grabber >= 0) {  // shake him off
-    me.grab -= (fabsf(wrapPi(me.yaw - pack.lastYaw)) + fabsf(me.pitch - pack.lastPitch)) * .13f + .1f * dt;
+  if (pack.grabber >= 0) {  // shake him off: a matter of the hand, so it asks for less of a turn where the usual mouse is slower
+    me.grab -= (fabsf(wrapPi(me.yaw - pack.lastYaw)) + fabsf(me.pitch - pack.lastPitch)) * (1.08f / MouseSpeed::USUAL) + .1f * dt;
     me.grab = clampf(me.grab, 0, 1);
     me.v.x *= expf(-22 * dt), me.v.z *= expf(-22 * dt);
     if (me.v.y > 0) me.v.y = 0;
@@ -158264,9 +158427,8 @@ bool slipDone() { return glass.done; }
 bool hudMouse(float mx, float my) {
   if (!glass.shopping) return false;
   if (mx || my) {
-    const float k = ink.H / 720;
-    glass.curX = clampf(glass.curX + mx * k, 0, ink.W - 4);
-    glass.curY = clampf(glass.curY + my * k, 0, ink.H - 4);
+    glass.curX = clampf(glass.curX + mx, 0, ink.W - 4);
+    glass.curY = clampf(glass.curY + my, 0, ink.H - 4);
     glass.curT = 0;
   }
   return true;
@@ -159037,7 +159199,7 @@ struct Game {
     gEnv.hour = fmodf(gEnv.hour + gEnv.rate * DT / 60, 24.f);
     gEvents.flip();
     gDash.blips.clear();
-    hero.look = norm(hero.mode == PM_BOARD ? yawDir(cam.yaw) : yawDir(mcam.yaw) + vec3{0, -sinf(mcam.pitch), 0});
+    hero.look = hero.mode == PM_BOARD ? yawDir(cam.yaw) : yawDir(mcam.yaw) * cosf(mcam.pitch) + vec3{0, -sinf(mcam.pitch), 0};
     stuntStep(DT);
     player.step(k, DT);
     if (hero.mode == PM_BOARD) {
@@ -159265,11 +159427,11 @@ struct Game {
     }
     if (mode != REPLAY) {
       if (mode == PLAY) {
-        float g = Front::gainOf(front.gain);
-        if (under::run.on()) {
-          if (!under::hudMouse(in.mx * g, in.my * g)) under::look(in.mx * g, in.my * (front.invert ? -g : g));
-        } else
-          mcam.look(in.mx * g, in.my * (front.invert ? -g : g));
+        const float g = MouseSpeed::turn(front.speed), turn = in.mx * g, tilt = in.my * (front.invert ? -g : g);
+        if (!under::run.on()) {
+          if (hero.mode != PM_BOARD && !missions.talking()) mcam.look(turn, tilt);  // else the camera looks after itself
+        } else if (const float k = gReach * ink.H / std::max(1, ink.ph); !under::hudMouse(in.mx * k, in.my * k))
+          under::look(turn, tilt);
       }
       if (mode != PAUSE && !was) acc += dt;
       int n = 0;
@@ -161078,6 +161240,11 @@ struct Window {
     while (id ev = msg<id>(app, "nextEventMatchingMask:untilDate:inMode:dequeue:", ~0UL, (id) nullptr, mode, (signed char)1))
       if (!event(ev)) msg<void>(app, "sendEvent:", ev);
   }
+  // How far the wheel has been turned. One with notches tells a tenth of one when it goes slowly: that is a whole one.
+  static float notches(id ev) {
+    const double y = msg<double>(ev, "deltaY");
+    return (float)(msg<signed char>(ev, "hasPreciseScrollingDeltas") ? y : y > 0 ? ceil(y) : floor(y));
+  }
   // One event; true when nobody else needs to see it. Types: 1-4 buttons down and up, left and right, 5 6 7 pointer moves, 10 11 key down and up, 12 shift and
   // its friends, 22 wheel.
   bool event(id ev) {
@@ -161114,10 +161281,10 @@ struct Window {
     if (msg<id>(ev, "window") != win || !msg<signed char>(app, "isActive")) return false;
     const CGPoint q = msg<CGPoint>(ev, "locationInWindow");
     const CGSize b = msgRect(view, "bounds").size;  // a click that only brings the window back does nothing else
-    if (ty == 22 && game.mode == Game::PLAY && under::run.on()) front.wheel += (float)msg<double>(ev, "deltaY");  // the next gun
+    if (ty == 22 && game.mode == Game::PLAY && under::run.on()) front.wheel += notches(ev);  // the next gun
     if (game.mode == Game::TITLE || game.mode == Game::PAUSE) {
       if (ty == 22)
-        front.wheel += (float)msg<double>(ev, "deltaY");
+        front.wheel += notches(ev);
       else
         front.point((float)(q.x / b.width), (float)(1 - q.y / b.height));
       if (ty == 1) front.press = inside(q, 0);
@@ -161136,12 +161303,13 @@ struct Window {
   }
   // Follows the size of the window, the sharpness of its screen and the screen's beat.
   void place() {
-    const CGRect b = toBacking(view, msgRect(view, "bounds"));
+    const CGRect a = msgRect(view, "bounds"), b = toBacking(view, a);
     const int w = std::max(1, (int)b.size.width), h = std::max(1, (int)b.size.height);
     if (!fresh && w == pw && h == ph) return;
     fresh = false;
     pw = w;
     ph = h;
+    gReach = (float)(b.size.width / std::max(1., (double)a.size.width));
     msg<void>(ctx, "update");
     id s = msg<id>(win, "screen");
     double hz = 0;
@@ -161537,10 +161705,13 @@ struct Window {
   bool quit = false, ready = false, fresh = true, grabbed = false, busy = false, menus = true;
   bool isFocused = false, mapped = false, f11Held = false;
   unsigned long warpSerial = 0;
-  bool resetWarp = false;
+  bool resetWarp = false, far = false;  // far: the pointer has come a good way from the middle
   int physical[256] = {}, xkbBase = -1;
-  int pw = 1280, ph = 720, lastMx = 0, lastMy = 0, warpX = 0, warpY = 0;
-  double touched = 0;
+  int pw = 1280, ph = 720, lastMx = 0, lastMy = 0, warpX = 0, warpY = 0, midX = 0, midY = 0;
+  int winX = 0, winY = 0;                                          // where the window begins on the screen
+  int endL = 0, endT = 0, endR = 1 << 30, endB = 1 << 30;  // what the pointer has found to be the end of the screen, inside the window
+  unsigned rootW = 1, rootH = 1;
+  double touched = 0, movedT = 0, stillT = 0;  // movedT: when the pointer moved last; stillT: until then it is not the hand that moves it
 
   // Key positions keep movement and number shortcuts reachable on non-US layouts.
   // The text on the key is used for the hints, as on the Mac.
@@ -161596,15 +161767,60 @@ struct Window {
     }
     if (kb) XkbFreeKeyboard(kb, XkbAllComponentsMask, True);
   }
-  void centre(bool reset = false) {
-    resetWarp = reset;
-    warpX = pw / 2;
-    warpY = ph / 2;
-    // The next real event may overtake or replace the synthetic motion at the centre.
-    // Use the request serial, so losing that event never freezes mouse look.
-    warpSerial = NextRequest(dpy);
-    XWarpPointer(dpy, None, win, 0, 0, 0, 0, warpX, warpY);
-    XFlush(dpy);
+  // The middle of what the screen shows of the window, which begins at (x, y) on it: a pointer can go no further than the screen.
+  void middle(int x, int y) {
+    winX = x;
+    winY = y;
+    int l = std::max(endL, -x), t = std::max(endT, -y), r = std::min({pw, (int)rootW - x, endR}), b = std::min({ph, (int)rootH - y, endB});
+    if (r - l < 16) l = 0, r = pw;
+    if (b - t < 16) t = 0, b = ph;
+    midX = (l + r) / 2;
+    midY = (t + b) / 2;
+    far = abs(lastMx - midX) > (r - l) / 8 || abs(lastMy - midY) > (b - t) / 8;
+  }
+  void middle() {
+    endL = endT = 0;
+    endR = endB = 1 << 30;
+    int x = 0, y = 0;
+    unsigned u = 0;
+    X11Window w = 0, root = DefaultRootWindow(dpy);
+    XGetGeometry(dpy, root, &w, &x, &y, &rootW, &rootH, &u, &u);
+    XTranslateCoordinates(dpy, win, root, 0, 0, &x, &y, &w);
+    middle(x, y);
+  }
+  // Sends the pointer to a place in the window and asks where it has got to. Next to a smaller screen there may be nothing behind its edge: then it stops
+  // twice at the same place. A quick hand moves it on between the order and the question, but not twice as far.
+  void send(int x, int y) {
+    X11Window r = 0, c = 0;
+    int a = 0, b = 0, wasX = 0, wasY = 0;
+    unsigned u = 0;
+    for (int i = 0; i < 2; i++) {
+      wasX = warpX;
+      wasY = warpY;
+      if (i) resetWarp = true;  // what the first try has moved is not the hand
+      // The next real event may overtake or replace the synthetic motion at the centre.
+      // Use the request serial, so losing that event never freezes mouse look.
+      warpSerial = NextRequest(dpy);
+      XWarpPointer(dpy, None, win, 0, 0, 0, 0, x, y);
+      if (!XQueryPointer(dpy, win, &r, &c, &a, &b, &warpX, &warpY, &u)) warpX = x, warpY = y;
+      if (warpX == x && warpY == y) return;
+    }
+    if (warpX == wasX && warpX < x) endR = warpX + 1;
+    if (warpX == wasX && warpX > x) endL = warpX;
+    if (warpY == wasY && warpY < y) endB = warpY + 1;
+    if (warpY == wasY && warpY > y) endT = warpY;
+  }
+  void centre(bool reset = false, bool feel = false) {
+    resetWarp = reset || feel;
+    if (feel) send(lastMx + (lastMx > midX ? 9 : -9), lastMy + (lastMy > midY ? 9 : -9));  // is it an edge that has stopped the hand?
+    if (reset)
+      for (const int d : {-20, 20}) send(midX + d, midY), send(midX, midY + d);  // is there one right beside the middle?
+    for (int i = 0; i < 3; i++) {
+      middle(winX, winY);
+      send(midX, midY);
+      if (warpX == midX && warpY == midY) break;
+      resetWarp = true;  // what the first try has moved is not the hand
+    }
   }
   void grab(bool on) {
     if (on == grabbed || !dpy || !win) return;
@@ -161613,8 +161829,9 @@ struct Window {
           XGrabPointer(dpy, win, True, ButtonPressMask | ButtonReleaseMask | PointerMotionMask, GrabModeAsync, GrabModeAsync,
                        win, blankCursor, CurrentTime) != GrabSuccess) return;
       grabbed = true;
-      lastMx = pw / 2;
-      lastMy = ph / 2;
+      middle();
+      lastMx = midX;
+      lastMy = midY;
       centre(true);
     } else {
       grabbed = false;
@@ -161862,7 +162079,12 @@ struct Window {
         if (ev.xconfigure.width != pw || ev.xconfigure.height != ph) {
           pw = std::max(1, ev.xconfigure.width);
           ph = std::max(1, ev.xconfigure.height);
-          if (grabbed) centre(true);
+          if (grabbed) {  // the edge of the window has taken the pointer along
+            stillT = now() + .15;
+            game.in.mx = game.in.my = 0;
+            middle();
+            centre(true);
+          }
           fresh = true;
         }
         continue;
@@ -161904,10 +162126,21 @@ struct Window {
             lastMy = warpY;
             warpSerial = 0;
           }
-          in.mx += (float)(ev.xmotion.x - lastMx);
-          in.my += (float)(ev.xmotion.y - lastMy);
+          const int x = ev.xmotion.x_root - ev.xmotion.x, y = ev.xmotion.y_root - ev.xmotion.y;
+          const double t = now();
+          if (x != winX || y != winY) {  // the window has moved, and other ends of the screen are near
+            stillT = t + .15;
+            endL = endT = 0;
+            endR = endB = 1 << 30;
+          }
+          if (ev.xmotion.x != lastMx || ev.xmotion.y != lastMy) movedT = t;
+          if (t >= stillT) {
+            in.mx += (float)(ev.xmotion.x - lastMx);
+            in.my += (float)(ev.xmotion.y - lastMy);
+          }
           lastMx = ev.xmotion.x;
           lastMy = ev.xmotion.y;
+          middle(x, y);
         } else if (game.mode == Game::TITLE || game.mode == Game::PAUSE) {
           front.point((float)ev.xmotion.x / std::max(1, pw), (float)ev.xmotion.y / std::max(1, ph));
         }
@@ -161946,7 +162179,11 @@ struct Window {
         }
       }
     }
-    if (grabbed && !warpSerial && (lastMx != pw / 2 || lastMy != ph / 2)) centre();
+    // Back to the middle only now and then: each time the pointer loses the fraction of a pixel that a slow hand has just added. When it rests as well:
+    // next to a smaller screen there may be an edge close to the middle, and a hand that pulls against it moves nothing.
+    const int off = std::max(abs(lastMx - midX), abs(lastMy - midY));
+    const bool rests = off > 2 && now() - movedT > (off > 16 ? .1 : .5);
+    if (grabbed && !warpSerial && (far || rests)) centre(false, rests);
   }
   void place() {
     if (!fresh) return;
@@ -162147,11 +162384,19 @@ static void hold() {
   const RECT one = {c.x, c.y, c.x + 1, c.y + 1};
   ClipCursor(&one);
 }
+// The pointer speed in the settings of Windows, 1 to 20, as pixels for one count of the mouse. "Enhance pointer precision" has a table of its own.
+static float reach() {
+  int s = 10, how[3] = {};
+  SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &s, 0);
+  if (SystemParametersInfoW(SPI_GETMOUSE, 0, how, 0) && how[2]) return std::max(1, s) / 10.f;
+  return s < 3 ? std::max(1, s) / 32.f : s < 10 ? (s - 2) / 8.f : 1 + (std::min(s, 20) - 10) / 4.f;
+}
 void grab(bool on) {
   if (on == grabbed) return;
   grabbed = on;
   absoluteX = absoluteY = -1;
   if (on) {
+    gReach = reach();
     GetCursorPos(&held);
     hold();
     SetCursor(nullptr);
@@ -162182,10 +162427,12 @@ static void raw(HRAWINPUT h) {
 
     const bool desk = m.usFlags & MOUSE_VIRTUAL_DESKTOP;
     const float qx = x / 65535 * GetSystemMetrics(desk ? SM_CXVIRTUALSCREEN : SM_CXSCREEN), qy = y / 65535 * GetSystemMetrics(desk ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
-    x = absoluteX < 0 ? 0 : qx - absoluteX;
-    y = absoluteY < 0 ? 0 : qy - absoluteY;
+    const float k = MouseSpeed::POINTS / MouseSpeed::COUNTS;  // pixels of a pointer that ends at the edge of the screen: that far has to be enough
+    x = absoluteX < 0 ? 0 : (qx - absoluteX) * k;
+    y = absoluteY < 0 ? 0 : (qy - absoluteY) * k;
     absoluteX = qx;
     absoluteY = qy;
+    gReach = 1 / k;
   }
   if (x || y) send(Do::TURN, 0, false, false, x, y);
 }
